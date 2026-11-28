@@ -24,16 +24,43 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Prepare SDK, NDK & jniLibs Folders
+      - name: Locate sdkmanager & Install SDK + NDK Packages
         run: |
           set -e
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export ANDROID_SDK_ROOT="$ANDROID_HOME"
+
+          SDKMANAGER_BIN=""
+          for candidate in \
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "$ANDROID_HOME/cmdline-tools/default/bin/sdkmanager" \
+            $(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)
+          do
+            if [ -x "$candidate" ]; then
+              SDKMANAGER_BIN="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$SDKMANAGER_BIN" ]; then
+            echo "Downloading Android cmdline-tools..."
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            curl -fL "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdtools.zip
+            unzip -q /tmp/cmdtools.zip -d "$ANDROID_HOME/cmdline-tools"
+            mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+            SDKMANAGER_BIN="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          export PATH="$(dirname "$SDKMANAGER_BIN"):$ANDROID_HOME/platform-tools:$PATH"
+          echo "$PATH" >> "$GITHUB_PATH"
+
           mkdir -p "$ANDROID_HOME/licenses"
           printf "8933bad161af4178b1185d1a37fbf41ea5269c55\n" > "$ANDROID_HOME/licenses/android-sdk-license"
           printf "d56f5fd87479de64642718ef799e084b26f13e46\n" > "$ANDROID_HOME/licenses/android-sdk-preview-license"
-          yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses > /dev/null 2>&1 || true
-          sdkmanager --sdk_root="$ANDROID_HOME" "platforms;android-36" "build-tools;35.0.0" "ndk;27.1.12297006" > /dev/null
+          printf "24333f8a63b6825ea9c5514f83c2829b004d1fee\n" > "$ANDROID_HOME/licenses/android-googletv-license"
+
+          (while true; do echo y; sleep 0.2; done) | "$SDKMANAGER_BIN" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER_BIN" --sdk_root="$ANDROID_HOME" --install "platforms;android-36" "build-tools;35.0.0" "ndk;27.1.12297006" >/dev/null
 
           mkdir -p app/src/main/jniLibs/arm64-v8a
           mkdir -p build_work
@@ -45,11 +72,12 @@ jobs:
             -o app/src/main/jniLibs/arm64-v8a/libytdlp.so
           chmod 0755 app/src/main/jniLibs/arm64-v8a/libytdlp.so
 
-          NDK_ROOT="${ANDROID_NDK_HOME:-/usr/local/lib/android/sdk/ndk/27.1.12297006}"
+          ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK_ROOT="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.1.12297006}"
           TOOLCHAIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
           CC="$TOOLCHAIN/aarch64-linux-android24-clang"
 
-          cd build_work
+          cd "$GITHUB_WORKSPACE/build_work"
           git clone --depth 1 https://github.com/quickjs-ng/quickjs.git quickjs-src
           cd quickjs-src
           make CONFIG_LTO=y CC="$CC" qjs
