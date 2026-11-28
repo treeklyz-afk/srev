@@ -1,4 +1,4 @@
-name: IDZ Push Sources, arm64-v8a Libs & metadata.json
+name: IDZ Push Project Sources Only
 
 on:
   push:
@@ -9,39 +9,19 @@ permissions:
   contents: write
 
 jobs:
-  push-all-sources-and-libs:
+  push-sources:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Set up Android SDK & NDK
-        uses: android-actions/setup-android@v3
-        with:
-          accept-android-sdk-licenses: true
-          packages: |
-            platforms;android-36
-            build-tools;35.0.0
-            ndk;27.1.12297006
-
-      - name: Accept Remaining SDK Licenses Non-Interactively
-        run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
-
-      - name: Write Complete Jetpack Compose App Sources
+      - name: Write Complete Project Source Files
         run: |
           set -e
           mkdir -p app/src/main/kotlin/com/idz
           mkdir -p app/src/main/res/values
           mkdir -p app/src/main/res/values-night
-          mkdir -p app/src/main/jniLibs/arm64-v8a
-          mkdir -p build_work
 
           cat <<'EOF' > app/build.gradle
           plugins {
@@ -1128,88 +1108,21 @@ jobs:
           }
           EOF
 
-      - name: Fetch yt-dlp, QuickJS & FFmpeg into app/src/main/jniLibs/arm64-v8a
-        run: |
-          set -e
-          curl -fL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp" \
-            -o app/src/main/jniLibs/arm64-v8a/libytdlp.so
-          chmod 0755 app/src/main/jniLibs/arm64-v8a/libytdlp.so
-
-          cd build_work
-          git clone --depth 1 https://github.com/quickjs-ng/quickjs.git quickjs-src
-          cd quickjs-src
-          NDK_ROOT="${ANDROID_NDK_HOME:-/usr/local/lib/android/sdk/ndk/27.1.12297006}"
-          TOOLCHAIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          CC="$TOOLCHAIN/aarch64-linux-android24-clang"
-          make CONFIG_LTO=y CC="$CC" qjs
-          cp qjs "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libqjs.so"
-          chmod 0755 "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libqjs.so"
-
-          cd "$GITHUB_WORKSPACE/build_work"
-          FF_URL=$(curl -s "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest" \
-            | grep -Eo 'https://[^"]+-linuxarm64-gpl-[^"]+\.tar\.xz' | head -n 1 || true)
-          if [ -n "$FF_URL" ]; then
-            curl -fL "$FF_URL" -o ffmpeg-arm64.tar.xz
-            tar -xf ffmpeg-arm64.tar.xz
-            FF_BIN=$(find . -type f -name "ffmpeg" | head -n 1)
-            cp "$FF_BIN" "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libffmpeg.so"
-          else
-            curl -fL "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/linux-arm64" \
-              -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libffmpeg.so"
-          fi
-          chmod 0755 "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libffmpeg.so"
-
-      - name: Generate metadata.json with Real Names & Sizes
-        run: |
-          set -e
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          jni_dir = Path("app/src/main/jniLibs/arm64-v8a")
-          repo = "${{ github.repository }}"
-          branch = "${{ github.ref_name }}"
-
-          items = [
-              ("yt-dlp Engine", "libytdlp.so"),
-              ("QuickJS Runtime", "libqjs.so"),
-              ("FFmpeg Media Engine", "libffmpeg.so"),
-          ]
-
-          libs = []
-          for real_name, fname in items:
-              p = jni_dir / fname
-              size = p.stat().st_size if p.exists() else 0
-              libs.append({
-                  "name": real_name,
-                  "file": fname,
-                  "abi": "arm64-v8a",
-                  "sizeBytes": size,
-                  "url": f"https://raw.githubusercontent.com/{repo}/{branch}/app/src/main/jniLibs/arm64-v8a/{fname}"
-              })
-
-          Path("metadata.json").write_text(json.dumps({"libs": libs}, indent=2))
-          PY
-
-      - name: Commit & Push All Sources, Libs & metadata.json
+      - name: Commit & Push Sources Only
         run: |
           set -e
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -f app/build.gradle \
-                     app/src/main/AndroidManifest.xml \
-                     app/src/main/res/values/colors.xml \
-                     app/src/main/res/values/themes.xml \
-                     app/src/main/res/values-night/themes.xml \
-                     app/src/main/kotlin/com/idz/MainActivity.kt \
-                     app/src/main/kotlin/com/idz/NetScreen.kt \
-                     app/src/main/jniLibs/arm64-v8a/libytdlp.so \
-                     app/src/main/jniLibs/arm64-v8a/libqjs.so \
-                     app/src/main/jniLibs/arm64-v8a/libffmpeg.so \
-                     metadata.json
+          git add app/build.gradle \
+                  app/src/main/AndroidManifest.xml \
+                  app/src/main/res/values/colors.xml \
+                  app/src/main/res/values/themes.xml \
+                  app/src/main/res/values-night/themes.xml \
+                  app/src/main/kotlin/com/idz/MainActivity.kt \
+                  app/src/main/kotlin/com/idz/NetScreen.kt
           if ! git diff --cached --quiet; then
-            git commit -m "chore: push IDZ sources, arm64-v8a libs & metadata.json"
+            git commit -m "chore: push IDZ project sources"
             git push
           else
-            echo "Everything already up to date."
+            echo "Sources already up to date."
           fi
