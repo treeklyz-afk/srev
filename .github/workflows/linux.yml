@@ -1,4 +1,4 @@
-name: IDZ Build Debug APK
+name: IDZ Build Libs, metadata.json & APK
 
 on:
   push:
@@ -7,8 +7,11 @@ on:
     branches: [ "main", "master" ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  assemble-debug-apk:
+  build-libs-and-apk:
     runs-on: ubuntu-latest
 
     steps:
@@ -21,27 +24,109 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK & NDK
-        uses: android-actions/setup-android@v3
-        with:
-          accept-android-sdk-licenses: true
-          packages: |
-            platforms;android-36
-            build-tools;35.0.0
-            ndk;27.1.12297006
+      - name: Prepare SDK, NDK & jniLibs Folders
+        run: |
+          set -e
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          mkdir -p "$ANDROID_HOME/licenses"
+          printf "8933bad161af4178b1185d1a37fbf41ea5269c55\n" > "$ANDROID_HOME/licenses/android-sdk-license"
+          printf "d56f5fd87479de64642718ef799e084b26f13e46\n" > "$ANDROID_HOME/licenses/android-sdk-preview-license"
+          yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses > /dev/null 2>&1 || true
+          sdkmanager --sdk_root="$ANDROID_HOME" "platforms;android-36" "build-tools;35.0.0" "ndk;27.1.12297006" > /dev/null
 
-      - name: Accept Remaining SDK Licenses Non-Interactively
-        run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          mkdir -p build_work
+
+      - name: Fetch yt-dlp, QuickJS & FFmpeg for arm64-v8a
+        run: |
+          set -e
+          curl -fL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp" \
+            -o app/src/main/jniLibs/arm64-v8a/libytdlp.so
+          chmod 0755 app/src/main/jniLibs/arm64-v8a/libytdlp.so
+
+          NDK_ROOT="${ANDROID_NDK_HOME:-/usr/local/lib/android/sdk/ndk/27.1.12297006}"
+          TOOLCHAIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC="$TOOLCHAIN/aarch64-linux-android24-clang"
+
+          cd build_work
+          git clone --depth 1 https://github.com/quickjs-ng/quickjs.git quickjs-src
+          cd quickjs-src
+          make CONFIG_LTO=y CC="$CC" qjs
+          cp qjs "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libqjs.so"
+          chmod 0755 "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libqjs.so"
+
+          cd "$GITHUB_WORKSPACE/build_work"
+          FF_URL=$(curl -s "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest" \
+            | grep -Eo 'https://[^"]+-linuxarm64-gpl-[^"]+\.tar\.xz' | head -n 1 || true)
+          if [ -n "$FF_URL" ]; then
+            curl -fL "$FF_URL" -o ffmpeg-arm64.tar.xz
+            tar -xf ffmpeg-arm64.tar.xz
+            FF_BIN=$(find . -type f -name "ffmpeg" | head -n 1)
+            cp "$FF_BIN" "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libffmpeg.so"
+          else
+            curl -fL "https://github.com/eugeneware/ffmpeg-static/releases/latest/download/linux-arm64" \
+              -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libffmpeg.so"
+          fi
+          chmod 0755 "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libffmpeg.so"
+
+      - name: Generate metadata.json with Real Names & Sizes
+        run: |
+          set -e
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          jni_dir = Path("app/src/main/jniLibs/arm64-v8a")
+          repo = "${{ github.repository }}"
+          branch = "${{ github.ref_name }}"
+
+          items = [
+              ("yt-dlp Engine", "libytdlp.so"),
+              ("QuickJS Runtime", "libqjs.so"),
+              ("FFmpeg Media Engine", "libffmpeg.so"),
+          ]
+
+          libs = []
+          for real_name, fname in items:
+              p = jni_dir / fname
+              size = p.stat().st_size if p.exists() else 0
+              libs.append({
+                  "name": real_name,
+                  "file": fname,
+                  "abi": "arm64-v8a",
+                  "sizeBytes": size,
+                  "url": f"https://raw.githubusercontent.com/{repo}/{branch}/app/src/main/jniLibs/arm64-v8a/{fname}"
+              })
+
+          Path("metadata.json").write_text(json.dumps({"libs": libs}, indent=2))
+          PY
 
       - name: Build Debug APK
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleDebug --stacktrace
 
-      - name: Upload Debug APK & metadata.json Artifact
+      - name: Commit Libs & metadata.json Back to Repo
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -f app/src/main/jniLibs/arm64-v8a/libytdlp.so \
+                     app/src/main/jniLibs/arm64-v8a/libqjs.so \
+                     app/src/main/jniLibs/arm64-v8a/libffmpeg.so \
+                     metadata.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update arm64-v8a libs & metadata.json"
+            git push
+          fi
+
+      - name: Upload APK & metadata.json Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: idz-debug-apk
+          name: idz-android-build
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             metadata.json
+            app/src/main/jniLibs/arm64-v8a/
