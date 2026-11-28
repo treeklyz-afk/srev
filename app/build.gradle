@@ -29,6 +29,14 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
+            pickFirsts += [
+                '**/libpython.so',
+                '**/libpython.zip.so',
+                '**/libqjs.so',
+                '**/libffmpeg.so',
+                '**/libffmpeg.zip.so',
+                '**/libffprobe.so'
+            ]
         }
     }
 
