@@ -28,7 +28,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -38,19 +37,16 @@ import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.QueuePlayNext
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Videocam
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -71,15 +67,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.yausername.ffmpeg.FFmpeg
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONObject
-import java.io.BufferedReader
 import java.io.File
-import java.io.InputStreamReader
 import java.util.Locale
 import java.util.UUID
 
@@ -95,21 +91,6 @@ private val IosTextPrimary = Color(0xFFFFFFFF)
 private val IosTextSecondary = Color(0xFF8E8E93)
 
 enum class MediaTypeTag { ALL, VIDEO, AUDIO, IMAGE, OTHER }
-
-data class RepoLibMeta(
-    val realName: String,
-    val fileName: String,
-    val downloadUrl: String,
-    val sizeBytes: Long
-)
-
-data class LibDownloadDialogState(
-    val visible: Boolean = false,
-    val currentLibName: String = "",
-    val currentFileName: String = "",
-    val sizeText: String = "",
-    val progressText: String = "Preparing..."
-)
 
 data class StreamFormatRow(
     val formatId: String,
@@ -174,158 +155,24 @@ private object StorageHub {
 
 private class DynamicMetadataController(private val context: Context) {
     private val http = OkHttpClient()
-    private val nativeDir: String = context.applicationInfo.nativeLibraryDir
-    private val libStore = File(context.filesDir, "idz_dynamic_libs").apply { if (!exists()) mkdirs() }
+    @Volatile private var runtimeReady = false
 
-    private fun resolveLib(baseName: String): File? {
-        val nativeSo = File(nativeDir, "lib$baseName.so")
-        if (nativeSo.exists() && nativeSo.canExecute()) return nativeSo
-        val localBin = File(libStore, baseName)
-        if (localBin.exists() && localBin.length() > 10_000) return localBin
-        return null
+    fun statusLine(): String = if (runtimeReady) {
+        "yt-dlp • Python • QuickJS • FFmpeg ready"
+    } else {
+        "Android yt-dlp • Python • QuickJS • FFmpeg bundled"
     }
 
-    fun statusLine(): String {
-        val yt = if (resolveLib("ytdlp") != null || resolveLib("yt-dlp") != null) "yt-dlp:OK" else "yt-dlp:NO"
-        val ff = if (resolveLib("ffmpeg") != null) "FFmpeg:OK" else "FFmpeg:NO"
-        val qj = if (resolveLib("qjs") != null) "QuickJS:OK" else "QuickJS:NO"
-        return "$yt • $ff • $qj"
+    private fun ensureRuntimeReady() {
+        if (runtimeReady) return
+        val appContext = context.applicationContext
+        YoutubeDL.getInstance().init(appContext)
+        FFmpeg.getInstance().init(appContext)
+        runtimeReady = true
     }
 
-    suspend fun fetchMetadataList(metadataUrl: String): List<RepoLibMeta> =
-        withContext(Dispatchers.IO) {
-            val fallback = listOf(
-                RepoLibMeta("yt-dlp Engine", "yt-dlp", "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp", 0L)
-            )
-            try {
-                val req = Request.Builder().url(metadataUrl).build()
-                http.newCall(req).execute().use { res ->
-                    if (!res.isSuccessful) return@withContext fallback
-                    val json = JSONObject(res.body?.string().orEmpty())
-                    val libsArr = json.optJSONArray("libs") ?: return@withContext fallback
-                    val parsed = mutableListOf<RepoLibMeta>()
-                    for (i in 0 until libsArr.length()) {
-                        val obj = libsArr.getJSONObject(i)
-                        val url = obj.optString("url")
-                        if (url.isNotBlank()) {
-                            parsed.add(
-                                RepoLibMeta(
-                                    realName = obj.optString("name", "Library ${i + 1}"),
-                                    fileName = obj.optString("file", "lib_${i + 1}"),
-                                    downloadUrl = url,
-                                    sizeBytes = obj.optLong("sizeBytes", 0L)
-                                )
-                            )
-                        }
-                    }
-                    if (parsed.isEmpty()) fallback else parsed
-                }
-            } catch (_: Exception) {
-                fallback
-            }
-        }
-
-    suspend fun downloadSingleLib(
-        meta: RepoLibMeta,
-        onDialogUpdate: (LibDownloadDialogState) -> Unit
-    ): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val req = Request.Builder().url(meta.downloadUrl).build()
-            http.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) return@withContext false
-                val body = res.body ?: return@withContext false
-                val totalBytes = if (meta.sizeBytes > 0L) meta.sizeBytes else body.contentLength()
-                val readableSize = formatBytes(totalBytes)
-
-                onDialogUpdate(
-                    LibDownloadDialogState(
-                        visible = true,
-                        currentLibName = meta.realName,
-                        currentFileName = meta.fileName,
-                        sizeText = readableSize,
-                        progressText = "Downloading ${meta.fileName}..."
-                    )
-                )
-
-                val outFile = File(libStore, meta.fileName)
-                val tmpFile = File(libStore, "${meta.fileName}.tmp")
-                var downloaded = 0L
-                val buf = ByteArray(8192)
-
-                body.byteStream().use { inp ->
-                    tmpFile.outputStream().use { out ->
-                        var read: Int
-                        while (inp.read(buf).also { read = it } != -1) {
-                            out.write(buf, 0, read)
-                            downloaded += read
-                            if (downloaded % (256 * 1024) == 0L) {
-                                onDialogUpdate(
-                                    LibDownloadDialogState(
-                                        visible = true,
-                                        currentLibName = meta.realName,
-                                        currentFileName = meta.fileName,
-                                        sizeText = readableSize,
-                                        progressText = "Received ${formatBytes(downloaded)}"
-                                    )
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (outFile.exists()) outFile.delete()
-                tmpFile.renameTo(outFile)
-                outFile.setExecutable(true, false)
-
-                onDialogUpdate(
-                    LibDownloadDialogState(
-                        visible = true,
-                        currentLibName = meta.realName,
-                        currentFileName = meta.fileName,
-                        sizeText = formatBytes(outFile.length()),
-                        progressText = "Completed (${formatBytes(outFile.length())})"
-                    )
-                )
-                true
-            }
-        } catch (e: Exception) {
-            onDialogUpdate(
-                LibDownloadDialogState(
-                    visible = true,
-                    currentLibName = meta.realName,
-                    currentFileName = meta.fileName,
-                    sizeText = formatBytes(meta.sizeBytes),
-                    progressText = "Error: ${e.message}"
-                )
-            )
-            false
-        }
-    }
-
-    private fun buildExecCommand(args: List<String>): List<String> {
-        val ytFile = resolveLib("ytdlp") ?: resolveLib("yt-dlp")
-            ?: throw IllegalStateException("yt-dlp binary missing.")
-        val ffFile = resolveLib("ffmpeg")
-        val qjFile = resolveLib("qjs")
-        val cmd = mutableListOf(ytFile.absolutePath)
-        if (ffFile != null) {
-            cmd.add("--ffmpeg-location")
-            cmd.add(ffFile.absolutePath)
-        }
-        if (qjFile != null) {
-            cmd.add("--js-runtimes")
-            cmd.add("quickjs:${qjFile.absolutePath}")
-        }
-        cmd.add("--no-check-certificates")
-        cmd.addAll(args)
-        return cmd
-    }
-
-    private fun applyEnv(pb: ProcessBuilder) {
-        val env = pb.environment()
-        env["LD_LIBRARY_PATH"] = "$nativeDir:${libStore.absolutePath}"
-        env["HOME"] = context.filesDir.absolutePath
-        env["TMPDIR"] = context.cacheDir.absolutePath
+    suspend fun initializeRuntime() = withContext(Dispatchers.IO) {
+        ensureRuntimeReady()
     }
 
     suspend fun inspectUrl(url: String, onLog: (String) -> Unit): Result<FetchedMediaBundle> =
@@ -347,57 +194,52 @@ private class DynamicMetadataController(private val context: Context) {
                         )
                     )
                 }
+
+                ensureRuntimeReady()
                 onLog("Extracting formats...")
-                val pb = ProcessBuilder(buildExecCommand(listOf("-J", "--no-playlist", url)))
-                applyEnv(pb)
-                val proc = pb.start()
-                val out = BufferedReader(InputStreamReader(proc.inputStream)).readText()
-                val err = BufferedReader(InputStreamReader(proc.errorStream)).readText()
-                val code = proc.waitFor()
-                if (code != 0 || out.isBlank()) {
-                    return@withContext Result.failure(Exception(err.ifBlank { "Exit $code" }))
-                }
-                val root = JSONObject(out)
-                val title = root.optString("title", "IDZ_Media_${System.currentTimeMillis()}")
-                val uploader = root.optString("uploader", "Social Source")
-                val dur = root.optInt("duration", 0)
-                val thumb = root.optString("thumbnail", "")
+                val request = YoutubeDLRequest(url).addOption("--no-playlist")
+                val info = YoutubeDL.getInstance().getInfo(request)
+                val title = info.title ?: "IDZ_Media_${System.currentTimeMillis()}"
                 val list = mutableListOf<StreamFormatRow>()
-                val arr = root.optJSONArray("formats")
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val f = arr.getJSONObject(i)
-                        val ext = f.optString("ext", "mp4")
-                        if (ext == "mhtml") continue
-                        val fmtId = f.optString("format_id")
-                        val vcodec = f.optString("vcodec", "none")
-                        val acodec = f.optString("acodec", "none")
-                        val height = f.optInt("height", 0)
-                        val fps = f.optInt("fps", 0)
-                        val bytes = f.optLong("filesize", f.optLong("filesize_approx", 0L))
-                        val direct = f.optString("url", "")
-                        val cat = when {
-                            vcodec == "none" && acodec != "none" -> MediaTypeTag.AUDIO
-                            ext in listOf("jpg", "jpeg", "png", "webp") -> MediaTypeTag.IMAGE
-                            vcodec != "none" -> MediaTypeTag.VIDEO
-                            else -> MediaTypeTag.OTHER
-                        }
-                        val label = when (cat) {
-                            MediaTypeTag.VIDEO -> if (height > 0) "${height}p ${ext.uppercase()}" else ext.uppercase()
-                            MediaTypeTag.AUDIO -> "${f.optInt("abr", 128)}kbps ${ext.uppercase()}"
-                            else -> ext.uppercase()
-                        }
-                        val sizeStr = if (bytes > 0L) formatBytes(bytes) else "Auto"
-                        list.add(StreamFormatRow(fmtId, ext, label, fps, sizeStr, acodec, cat, direct))
+                info.formats?.forEach { format ->
+                    val ext = format.ext ?: "mp4"
+                    val formatId = format.formatId ?: return@forEach
+                    if (ext == "mhtml") return@forEach
+                    val vcodec = format.vcodec ?: "none"
+                    val acodec = format.acodec ?: "none"
+                    val category = when {
+                        vcodec == "none" && acodec != "none" -> MediaTypeTag.AUDIO
+                        ext in listOf("jpg", "jpeg", "png", "webp") -> MediaTypeTag.IMAGE
+                        vcodec != "none" -> MediaTypeTag.VIDEO
+                        else -> MediaTypeTag.OTHER
                     }
+                    val label = when (category) {
+                        MediaTypeTag.VIDEO -> if (format.height > 0) "${format.height}p ${ext.uppercase()}" else ext.uppercase()
+                        MediaTypeTag.AUDIO -> "${if (format.abr > 0) format.abr else 128}kbps ${ext.uppercase()}"
+                        else -> ext.uppercase()
+                    }
+                    val size = if (format.fileSize > 0L) format.fileSize else format.fileSizeApproximate
+                    list.add(
+                        StreamFormatRow(
+                            formatId = formatId,
+                            ext = ext,
+                            label = label,
+                            fps = format.fps,
+                            sizeText = if (size > 0L) formatBytes(size) else "Auto",
+                            acodec = acodec,
+                            category = category,
+                            directUrl = format.url ?: ""
+                        )
+                    )
                 }
-                list.add(0, StreamFormatRow("bestaudio", "mp3", "Best Audio MP3", 0, "Auto", "mp3", MediaTypeTag.AUDIO))
+                list.add(StreamFormatRow("bestaudio", "mp3", "Best Audio MP3", 0, "Auto", "mp3", MediaTypeTag.AUDIO))
+                val duration = info.duration
                 Result.success(
                     FetchedMediaBundle(
                         title = title,
-                        uploader = uploader,
-                        durationText = if (dur > 0) "${dur / 60}m ${dur % 60}s" else "Media",
-                        thumbnailUrl = thumb,
+                        uploader = info.uploader ?: "Social Source",
+                        durationText = if (duration > 0) "${duration / 60}m ${duration % 60}s" else "Media",
+                        thumbnailUrl = info.thumbnail ?: "",
                         sourceUrl = url,
                         formats = list.reversed()
                     )
@@ -417,46 +259,46 @@ private class DynamicMetadataController(private val context: Context) {
                     val target = File(outDir, "${safePrefix}.${task.format.ext}")
                     val req = Request.Builder().url(task.format.directUrl).build()
                     http.newCall(req).execute().use { res ->
-                        res.body?.byteStream()?.use { inp ->
-                            target.outputStream().use { out -> inp.copyTo(out) }
-                        }
+                        if (!res.isSuccessful) throw IllegalStateException("Image request failed (${res.code})")
+                        val body = res.body ?: throw IllegalStateException("Image response was empty")
+                        body.byteStream().use { inp -> target.outputStream().use { out -> inp.copyTo(out) } }
                     }
                     StorageHub.refreshGallery(context, target)
                     return@withContext Result.success(target)
                 }
+
+                ensureRuntimeReady()
                 val template = "${outDir.absolutePath}/%(title).60s_%(height)sp.%(ext)s"
-                val args = mutableListOf<String>()
+                val request = YoutubeDLRequest(task.sourceUrl).addOption("--newline").addOption("-o", template)
                 when {
-                    task.format.formatId == "bestaudio" -> args.addAll(listOf("-x", "--audio-format", "mp3", "--audio-quality", "0"))
-                    task.category == MediaTypeTag.VIDEO && task.format.acodec == "none" ->
-                        args.addAll(listOf("-f", "${task.format.formatId}+bestaudio/best", "--merge-output-format", "mp4"))
-                    else -> args.addAll(listOf("-f", task.format.formatId))
+                    task.format.formatId == "bestaudio" -> request
+                        .addOption("-x")
+                        .addOption("--audio-format", "mp3")
+                        .addOption("--audio-quality", "0")
+                    task.category == MediaTypeTag.VIDEO && task.format.acodec == "none" -> request
+                        .addOption("-f", "${task.format.formatId}+bestaudio/best")
+                        .addOption("--merge-output-format", "mp4")
+                    else -> request.addOption("-f", task.format.formatId)
                 }
-                args.addAll(listOf("--newline", "-o", template, task.sourceUrl))
-                val pb = ProcessBuilder(buildExecCommand(args))
-                pb.redirectErrorStream(true)
-                applyEnv(pb)
-                val proc = pb.start()
-                val reader = BufferedReader(InputStreamReader(proc.inputStream))
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    line?.let {
-                        if (it.contains("[download]") || it.contains("[Merger]") || it.contains("[ExtractAudio]")) {
-                            onStatus(it.take(55))
-                        }
+                val startedAt = System.currentTimeMillis()
+                val response = YoutubeDL.getInstance().execute(request, null, { progress, eta, line ->
+                    if (line.contains("[download]") || line.contains("[Merger]") || line.contains("[ExtractAudio]")) {
+                        onStatus(line.take(55))
+                    } else if (progress > 0f) {
+                        onStatus("${progress.toInt()}% · ${eta}s ETA")
                     }
-                }
-                val code = proc.waitFor()
-                if (code == 0) {
-                    val newest = outDir.listFiles()?.maxByOrNull { it.lastModified() }
+                })
+                if (response.exitCode == 0) {
+                    val newest = outDir.listFiles()?.filter { it.lastModified() >= startedAt - 2_000L }
+                        ?.maxByOrNull { it.lastModified() }
                     if (newest != null) {
                         StorageHub.refreshGallery(context, newest)
                         Result.success(newest)
                     } else {
-                        Result.failure(Exception("Saved in Idz/${outDir.name}"))
+                        Result.failure(Exception("Saved in Idz/${outDir.name}, but output file was not found"))
                     }
                 } else {
-                    Result.failure(Exception("Exit $code"))
+                    Result.failure(Exception(response.err.ifBlank { "yt-dlp exited with code ${response.exitCode}" }))
                 }
             } catch (e: Exception) {
                 Result.failure(e)
@@ -472,9 +314,6 @@ fun NetScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val controller = remember { DynamicMetadataController(context) }
-    val repoMetaUrl = remember {
-        "https://raw.githubusercontent.com/${BuildConfig.APPLICATION_ID}/main/metadata.json"
-    }
 
     var urlInput by remember { mutableStateOf("") }
     var diagText by remember { mutableStateOf(controller.statusLine()) }
@@ -482,7 +321,6 @@ fun NetScreen(
     var extractLog by remember { mutableStateOf("") }
     var mediaBundle by remember { mutableStateOf<FetchedMediaBundle?>(null) }
     var selectedFilter by remember { mutableStateOf(MediaTypeTag.ALL) }
-    var dialogState by remember { mutableStateOf(LibDownloadDialogState()) }
     val downloadQueue = remember { mutableStateListOf<QueueTaskItem>() }
     var queueRunning by remember { mutableStateOf(false) }
 
@@ -491,21 +329,17 @@ fun NetScreen(
         diagText = controller.statusLine()
     }
 
-    fun startMetadataDownloadFlow() {
+    fun initializeBundledRuntime() {
         scope.launch {
-            dialogState = LibDownloadDialogState(
-                visible = true,
-                currentLibName = "Reading metadata.json",
-                currentFileName = "metadata.json",
-                sizeText = "Checking...",
-                progressText = "Fetching library metadata..."
-            )
-            val libs = controller.fetchMetadataList(repoMetaUrl)
-            for (item in libs) {
-                controller.downloadSingleLib(item) { updated -> dialogState = updated }
+            diagText = "Initializing Android tools..."
+            try {
+                controller.initializeRuntime()
+                diagText = controller.statusLine()
+                Toast.makeText(context, "Bundled tools are ready", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                diagText = "Tool initialization failed"
+                Toast.makeText(context, "Tools: ${e.message}", Toast.LENGTH_LONG).show()
             }
-            diagText = controller.statusLine()
-            dialogState = dialogState.copy(visible = false)
         }
     }
 
@@ -577,33 +411,6 @@ fun NetScreen(
         }
     }
 
-    if (dialogState.visible) {
-        AlertDialog(
-            onDismissRequest = { },
-            containerColor = IosCard,
-            title = { Text("Downloading Library", color = IosTextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Name: ${dialogState.currentLibName}", color = IosTextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    Text("File: ${dialogState.currentFileName}", color = IosTextSecondary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                    Text("Size: ${dialogState.sizeText}", color = IosGreen, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(50)),
-                        color = IosBlue,
-                        trackColor = IosElevated
-                    )
-                    Text(dialogState.progressText, color = IosTextSecondary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { dialogState = dialogState.copy(visible = false) }) {
-                    Text("Hide", color = IosBlue)
-                }
-            }
-        )
-    }
-
     LazyColumn(
         modifier = Modifier.fillMaxSize().background(IosBlack).statusBarsPadding().navigationBarsPadding(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
@@ -626,11 +433,11 @@ fun NetScreen(
                     }
                 }
                 Spacer(modifier = Modifier.width(8.dp))
-                Surface(onClick = { startMetadataDownloadFlow() }, shape = RoundedCornerShape(14.dp), color = IosElevated) {
+                Surface(onClick = { initializeBundledRuntime() }, shape = RoundedCornerShape(14.dp), color = IosElevated) {
                     Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.CloudDownload, contentDescription = "Meta Libs", tint = IosBlue, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.CheckCircle, contentDescription = "Initialize bundled tools", tint = IosBlue, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(5.dp))
-                        Text("Meta Libs", color = IosBlue, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Tools", color = IosBlue, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }

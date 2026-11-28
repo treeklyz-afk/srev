@@ -16,6 +16,7 @@
         tools:ignore="ScopedStorage" />
 
     <application
+        android:extractNativeLibs="true"
         android:allowBackup="true"
         android:label="IDZ"
         android:requestLegacyExternalStorage="true"
