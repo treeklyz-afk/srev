@@ -19,7 +19,7 @@
         android:allowBackup="true"
         android:label="IDZ"
         android:requestLegacyExternalStorage="true"
-        android:theme="@style/Theme.AppCompat.NoActionBar"
+        android:theme="@style/Theme.Idz"
         android:usesCleartextTraffic="true">
 
         <activity
