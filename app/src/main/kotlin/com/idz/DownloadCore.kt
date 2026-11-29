@@ -200,11 +200,6 @@ internal class MediaDownloadWorker(context: Context, params: WorkerParameters) :
         }
     }
 
-    override fun onStopped() {
-        super.onStopped()
-        if (jobId.isNotBlank()) YoutubeDL.destroyProcessById(jobId)
-    }
-
     private fun createForegroundInfo(job: DownloadJob, message: String, percent: Int): ForegroundInfo {
         val manager = appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
