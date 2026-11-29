@@ -1,5 +1,11 @@
 # srev
 
+## App screens and downloads
+
+The app now has four screens: **Extract** analyzes a media URL, **Formats** lists available video/audio/image formats, **Quality** confirms the selected stream and save folder, and **Downloads** shows saved jobs and their current progress. Use the Download Manager controls to pause (keep the partial file), resume, cancel, or remove jobs.
+
+Downloads run as long-running WorkManager foreground work with a persistent notification and their job state is stored locally. They are designed to continue when the activity is closed or swiped away from Recents. Android can still stop work after the user force-stops the app, uninstalls it, disables its notifications/restrictions, or when system/network conditions intervene; on Android 13 and newer, allow notifications so download progress is visible. Resuming depends on the source supporting yt-dlp's partial-file continuation.
+
 ## Build the Android APK
 
 Pushes and pull requests targeting `main` or `master`, as well as manual runs, build the debug APK with GitHub Actions. CI uses the same checked-in Gradle Wrapper as local builds.
