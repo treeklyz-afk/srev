@@ -2,15 +2,33 @@
 
 ## Build the Android APK
 
-Pushes and pull requests targeting `main` or `master`, as well as manual runs, build the debug APK with GitHub Actions.
+Pushes and pull requests targeting `main` or `master`, as well as manual runs, build the debug APK with GitHub Actions. CI uses the same checked-in Gradle Wrapper as local builds.
 
-To download it, open the repository's **Actions** tab, select **Build Android APK**, open a successful run, and download the `srev-debug-apk` artifact. The APK is built at `app/build/outputs/apk/debug/app-debug.apk` and the workflow keeps the artifact for 14 days.
+To download the APK, open the repository's **Actions** tab, select **Build Android APK**, open a successful run, and download the `srev-debug-apk` artifact. The workflow keeps it for 14 days.
 
-For a local build, use JDK 17, install Android SDK platform 36 and build-tools 36.0.0, then run:
+For a local build, install JDK 17 and Android SDK platform 36 plus build-tools 36.0.0, then run from the repository root:
 
 ```sh
-gradle --no-daemon :app:assembleDebug
+./gradlew --no-daemon :app:assembleDebug
 ```
+
+The Gradle Wrapper files are committed in the repository and pin Gradle 8.13. The first build downloads that distribution automatically; you do not need to install Gradle separately.
+
+## Build with AndroidIDE
+
+In AndroidIDE, first install its terminal, JDK, SDK, and command-line tools as described in the [AndroidIDE setup guide](https://docs.androidide.com/user/installation.html). In the AndroidIDE terminal, install the SDK platform and build tools used by this project:
+
+```sh
+sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+```
+
+Open the repository root (the folder containing `settings.gradle` and `gradlew`) as an existing project, wait for Gradle sync, and use **Run/Build**. The checked-in wrapper makes AndroidIDE use Gradle 8.13 instead of its fallback Gradle 7.4. The project requires JDK 17 and AGP 8.13.2. If the IDE toolbar does not invoke the wrapper, run this in its terminal from the repository root:
+
+```sh
+./gradlew --no-daemon :app:assembleDebug
+```
+
+The APK is created at `app/build/outputs/apk/debug/app-debug.apk`. AndroidIDE's project says it is no longer maintained, so the exact experience can vary by IDE release and installed SDK components.
 
 ## Bundled Android media tools
 
