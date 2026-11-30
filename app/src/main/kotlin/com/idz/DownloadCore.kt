@@ -4,10 +4,13 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ForegroundInfo
+import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.yausername.ffmpeg.FFmpeg
@@ -18,6 +21,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.UUID
 
 private const val JOB_PREFS = "idz_download_jobs"
@@ -26,6 +31,21 @@ private const val CHANNEL_ID = "idz_downloads"
 private const val CHANNEL_NAME = "Downloads"
 private const val NOTIFICATION_ID_BASE = 4100
 internal const val EMBEDDED_YTDLP_VERSION = "2026.11.23"
+
+internal object AdultAccess {
+    private const val PREFS = "idz_privacy_settings"
+    private const val CONSENT = "adult_access_consented"
+    fun isGranted(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(CONSENT, false)
+    fun setGranted(context: Context, granted: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(CONSENT, granted).putLong("adult_consent_updated_at", System.currentTimeMillis()).apply()
+    }
+    fun isAdultUrl(url: String): Boolean {
+        val host = runCatching { Uri.parse(url).host?.lowercase(Locale.ROOT)?.trimEnd('.') }.getOrNull() ?: return false
+        return host.matches(Regex("(?:(?:[a-z0-9-]+)\\.)*xnxx\\d*\\.com")) ||
+            host.matches(Regex("(?:(?:[a-z0-9-]+)\\.)*xhamster\\d*\\.(?:com|one|desi)"))
+    }
+}
 
 internal object MediaRuntime {
     @Volatile private var initialized = false
@@ -70,11 +90,18 @@ internal object MediaRuntime {
 internal object DownloadPreferences {
     private const val PREFS = "idz_download_settings"
     private const val MAX_FRAGMENTS = "max_fragments"
+    private const val AUTO_DELETE_ADULT = "auto_delete_adult_after_24h"
     fun maxFragments(context: Context): Int = context.applicationContext
         .getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(MAX_FRAGMENTS, 8).coerceIn(1, 16)
     fun setMaxFragments(context: Context, value: Int) {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putInt(MAX_FRAGMENTS, value.coerceIn(1, 16)).apply()
+    }
+    fun autoDeleteAdultMedia(context: Context): Boolean = context.applicationContext
+        .getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(AUTO_DELETE_ADULT, true)
+    fun setAutoDeleteAdultMedia(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(AUTO_DELETE_ADULT, enabled).apply()
     }
 }
 
@@ -170,6 +197,11 @@ internal object DownloadRepository {
         WorkManager.getInstance(context).cancelUniqueWork(workName(id))
     }
 
+    fun cancelAdultJobs(context: Context) {
+        all(context).filter { AdultAccess.isAdultUrl(it.sourceUrl) && it.status in listOf("Queued", "Downloading", "Paused") }
+            .forEach { cancel(context, it.id) }
+    }
+
     fun remove(context: Context, id: String) {
         val job = get(context, id) ?: return
         if (job.status in listOf("Queued", "Downloading", "Pausing")) cancel(context, id)
@@ -196,15 +228,20 @@ internal class MediaDownloadWorker(context: Context, params: WorkerParameters) :
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val job = DownloadRepository.get(appContext, jobId) ?: return@withContext Result.failure()
+        val adultSource = AdultAccess.isAdultUrl(job.sourceUrl)
+        if (adultSource && !AdultAccess.isGranted(appContext)) {
+            DownloadRepository.update(appContext, jobId) { it.copy(status = "Failed", error = "Adult access consent is off", progressText = "Blocked by consent setting") }
+            return@withContext Result.failure()
+        }
         try {
             DownloadRepository.update(appContext, jobId) { it.copy(status = "Downloading", progressText = "Starting download", error = "") }
             setForeground(createForegroundInfo(job, "Starting download", 0))
             MediaRuntime.initialize(appContext)
-            val folder = StorageHub.folderFor(job.category)
-            val prefix = safeFilename(job.title).take(32).ifBlank { "IDZ_Media" }
+            val folder = if (adultSource) StorageHub.adultFolder(appContext) else StorageHub.folderFor(job.category)
+            val outputStem = if (adultSource) "media_${job.id.take(8)}" else "${safeFilename(job.title).take(32).ifBlank { "IDZ_Media" }}_${job.id.take(8)}_"
             val start = System.currentTimeMillis()
             if (job.category == MediaTypeTag.IMAGE && job.directUrl.isNotBlank()) {
-                val target = File(folder, "${prefix}_${job.id.take(8)}.${job.extension}")
+                val target = File(folder, if (adultSource) "$outputStem.${job.extension}" else "${outputStem.removeSuffix("_")}.${job.extension}")
                 val connection = java.net.URL(job.directUrl).openConnection()
                 connection.connectTimeout = 20000; connection.readTimeout = 30000
                 connection.getInputStream().use { input -> target.outputStream().use { output ->
@@ -215,11 +252,12 @@ internal class MediaDownloadWorker(context: Context, params: WorkerParameters) :
                         DownloadRepository.update(appContext, jobId) { it.copy(progressText = "${total / 1024} KB") }
                     }
                 } }
-                StorageHub.refreshGallery(appContext, target)
+                if (!adultSource) StorageHub.refreshGallery(appContext, target)
                 DownloadRepository.update(appContext, jobId) { it.copy(status = "Completed", progress = 1f, progressText = "Saved", savedPath = target.absolutePath) }
                 return@withContext Result.success()
             }
-            val template = "${folder.absolutePath}/${prefix}_${job.id.take(8)}_%(title).50s.%(ext)s"
+            val template = if (adultSource) "${folder.absolutePath}/$outputStem.%(ext)s"
+            else "${folder.absolutePath}/${outputStem}%(title).50s.%(ext)s"
             val request = YoutubeDLRequest(job.sourceUrl).addOption("--no-playlist").addOption("--newline").addOption("--continue")
                 .addOption("--concurrent-fragments", DownloadPreferences.maxFragments(appContext).toString())
                 .addOption("-o", template)
@@ -235,10 +273,10 @@ internal class MediaDownloadWorker(context: Context, params: WorkerParameters) :
                 setForegroundAsync(createForegroundInfo(job, message, percent.toInt()))
             }
             if (response.exitCode != 0) throw IllegalStateException(response.err.ifBlank { "yt-dlp exited with code ${response.exitCode}" })
-            val saved = folder.listFiles()?.filter { it.name.startsWith("${prefix}_${job.id.take(8)}_") && it.lastModified() >= start - 2000L && !it.name.endsWith(".part") }
+            val saved = folder.listFiles()?.filter { it.name.startsWith(outputStem) && it.lastModified() >= start - 2000L && !it.name.endsWith(".part") }
                 ?.maxByOrNull { it.lastModified() }
             if (saved == null) throw IllegalStateException("Download finished, but the saved file was not found")
-            StorageHub.refreshGallery(appContext, saved)
+            if (!adultSource) StorageHub.refreshGallery(appContext, saved)
             DownloadRepository.update(appContext, jobId) { it.copy(status = "Completed", progress = 1f, progressText = "Saved · ${saved.name}", savedPath = saved.absolutePath, error = "") }
             Result.success()
         } catch (e: Exception) {
@@ -275,4 +313,25 @@ internal class MediaDownloadWorker(context: Context, params: WorkerParameters) :
     private fun safeFilename(value: String) = value.replace(Regex("[^a-zA-Z0-9._-]"), "_")
 
     companion object { const val KEY_JOB_ID = "job_id" }
+}
+
+internal class AdultMediaCleanupWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        try {
+            StorageHub.cleanExpiredAdultFiles(applicationContext)
+            Result.success()
+        } catch (_: Exception) {
+            Result.retry()
+        }
+    }
+
+    companion object {
+        private const val WORK_NAME = "idz_adult_media_cleanup_24h"
+        fun schedule(context: Context) {
+            val request = PeriodicWorkRequestBuilder<AdultMediaCleanupWorker>(24, TimeUnit.HOURS).build()
+            WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
+                WORK_NAME, ExistingPeriodicWorkPolicy.KEEP, request
+            )
+        }
+    }
 }

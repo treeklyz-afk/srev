@@ -121,17 +121,6 @@ data class FetchedMediaBundle(
 
 private enum class AppScreen(val label: String) { EXTRACT("Extract"), FORMATS("Formats"), QUALITY("Quality"), MANAGER("Downloads"), ADULT("Adult"), SETTINGS("Settings") }
 
-/** Adult access is opt-in and stored only on this device; no provider page loads until consent is granted. */
-private object AdultAccess {
-    private const val PREFS = "idz_privacy_settings"
-    private const val CONSENT = "adult_access_consented"
-    fun isGranted(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(CONSENT, false)
-    fun setGranted(context: Context, granted: Boolean) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putBoolean(CONSENT, granted).putLong("adult_consent_updated_at", System.currentTimeMillis()).apply()
-    }
-}
-
 private fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "Size unknown"
     val mb = bytes / 1024.0 / 1024.0
@@ -139,6 +128,8 @@ private fun formatBytes(bytes: Long): String {
 }
 
 internal object StorageHub {
+    private fun adultFolderPath() = File(android.os.Environment.getExternalStorageDirectory(), ".xoo")
+
     fun initIdzFolders(): Map<MediaTypeTag, File> {
         val root = File(android.os.Environment.getExternalStorageDirectory(), "Idz")
         val folders = mapOf(MediaTypeTag.VIDEO to File(root, "Video"), MediaTypeTag.AUDIO to File(root, "Audio"), MediaTypeTag.IMAGE to File(root, "Image"), MediaTypeTag.OTHER to File(root, "Files"))
@@ -147,9 +138,27 @@ internal object StorageHub {
     }
     fun folderFor(tag: MediaTypeTag): File = initIdzFolders()[tag] ?: initIdzFolders()[MediaTypeTag.OTHER]!!
     fun refreshGallery(context: Context, file: File) = android.media.MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), null, null)
-    fun offlineMediaFiles(): List<File> {
+    fun adultFolder(context: Context): File {
+        val folder = adultFolderPath()
+        folder.mkdirs()
+        runCatching { File(folder, ".nomedia").createNewFile() }
+        cleanExpiredAdultFiles(context)
+        return folder
+    }
+    fun cleanExpiredAdultFiles(context: Context): Int {
+        if (!DownloadPreferences.autoDeleteAdultMedia(context)) return 0
+        val folder = adultFolderPath()
+        if (!folder.isDirectory) return 0
+        val cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L
+        return folder.listFiles().orEmpty().filter { it.isFile && it.name != ".nomedia" && it.lastModified() in 1 until cutoff }
+            .count { it.delete() }
+    }
+    fun offlineMediaFiles(context: Context): List<File> {
         val mediaExtensions = setOf("mp4", "m4v", "mkv", "webm", "mov", "3gp", "ts", "mp3", "m4a", "aac", "opus", "ogg", "wav", "jpg", "jpeg", "png", "webp", "gif")
-        return initIdzFolders().values.flatMap { folder ->
+        cleanExpiredAdultFiles(context)
+        val folders = initIdzFolders().values.toMutableList()
+        if (adultFolderPath().isDirectory) folders.add(adultFolderPath())
+        return folders.flatMap { folder ->
             folder.listFiles().orEmpty().filter { it.isFile && it.extension.lowercase(Locale.ROOT) in mediaExtensions }
         }.sortedByDescending { it.lastModified() }
     }
@@ -204,11 +213,21 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
     var jobs by remember { mutableStateOf(DownloadRepository.all(context)) }
     val notifyPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
-    LaunchedEffect(hasStorageAccess) { if (hasStorageAccess) StorageHub.initIdzFolders() }
+    LaunchedEffect(hasStorageAccess) {
+        if (hasStorageAccess) {
+            StorageHub.initIdzFolders()
+            withContext(Dispatchers.IO) { StorageHub.cleanExpiredAdultFiles(context) }
+        }
+    }
     LaunchedEffect(screen) { while (true) { jobs = DownloadRepository.all(context); delay(900) } }
     fun extract() {
         val clean = urlInput.trim()
         if (clean.isBlank()) { Toast.makeText(context, "Pehle media URL paste karein", Toast.LENGTH_SHORT).show(); return }
+        if (AdultAccess.isAdultUrl(clean) && !adultConsent) {
+            screen = AppScreen.ADULT
+            Toast.makeText(context, "Adult link analyze karne se pehle Settings/Adult consent allow karein", Toast.LENGTH_LONG).show()
+            return
+        }
         scope.launch {
             extracting = true; bundle = null; extractLog = "Starting analysis…"
             val result = controller.inspectUrl(clean) { extractLog = it }
@@ -283,7 +302,12 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
                     adultConsent = adultConsent,
                     runtimeText = controller.statusLine(),
                     onEnableAdult = { screen = AppScreen.ADULT },
-                    onRevokeConsent = { AdultAccess.setGranted(context, false); adultConsent = false; screen = AppScreen.EXTRACT },
+                    onRevokeConsent = {
+                        AdultAccess.setGranted(context, false)
+                        DownloadRepository.cancelAdultJobs(context)
+                        adultConsent = false
+                        screen = AppScreen.EXTRACT
+                    },
                     onClearHistory = {
                         DownloadRepository.all(context).filter { it.status !in listOf("Downloading", "Queued", "Paused") }.forEach { DownloadRepository.remove(context, it.id) }
                         jobs = DownloadRepository.all(context)
@@ -412,9 +436,10 @@ private fun AdultHubScreen(
     onPlayOffline: (File) -> Unit,
     onAnalyzeClipboard: () -> Unit
 ) {
+    val context = LocalContext.current
     var offlineFiles by remember { mutableStateOf(emptyList<File>()) }
     LaunchedEffect(hasStorageAccess) {
-        offlineFiles = if (hasStorageAccess) withContext(Dispatchers.IO) { StorageHub.offlineMediaFiles() } else emptyList()
+        offlineFiles = if (hasStorageAccess) withContext(Dispatchers.IO) { StorageHub.offlineMediaFiles(context) } else emptyList()
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(IosCard).border(1.dp, IosBorder, RoundedCornerShape(20.dp)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -434,7 +459,7 @@ private fun AdultHubScreen(
             }
         }
         Text("Offline library", color = IosTextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        Text("These are media files already saved under Idz/. They open locally and do not need a network connection. Live site pages, search, and new downloads still need internet.", color = IosTextSecondary, fontSize = 12.sp)
+        Text("Adult-source downloads are stored in /storage/emulated/0/.xoo; other media is under Idz/. Files open locally without internet. Expired .xoo files are deleted after 24 hours when cleanup runs; Android may delay cleanup. Files are not encrypted. Expired items are not fetched again automatically—download them again manually with internet access.", color = IosTextSecondary, fontSize = 12.sp)
         if (!hasStorageAccess) {
             Surface(onClick = onRequestStorageAccess, shape = RoundedCornerShape(16.dp), color = IosCard) {
                 Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -470,8 +495,10 @@ private fun SettingsScreen(
     onClearHistory: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var confirmClear by remember { mutableStateOf(false) }
     var maxFragments by remember { mutableStateOf(DownloadPreferences.maxFragments(context).toFloat()) }
+    var autoDeleteAdult by remember { mutableStateOf(DownloadPreferences.autoDeleteAdultMedia(context)) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Settings", color = IosTextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(IosCard).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -499,6 +526,19 @@ private fun SettingsScreen(
                 steps = 14
             )
             Text("Used by yt-dlp for segmented HLS/DASH media where supported. Higher values may use more bandwidth, battery, or source-server capacity; direct-file speeds are not guaranteed to change.", color = IosTextSecondary, fontSize = 12.sp)
+        }
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(IosCard).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Column(Modifier.weight(1f)) {
+                    Text("Auto-delete adult files after 24 hours", color = IosTextPrimary, fontWeight = FontWeight.SemiBold)
+                    Text("Removes files older than 24 hours from /storage/emulated/0/.xoo on the next cleanup run. This is primary shared storage, not a removable microSD card. Android may delay background cleanup. The folder is hidden from gallery scans, not encrypted; expired files are not fetched again automatically.", color = IosTextSecondary, fontSize = 12.sp)
+                }
+                Switch(checked = autoDeleteAdult, onCheckedChange = { enabled ->
+                    autoDeleteAdult = enabled
+                    DownloadPreferences.setAutoDeleteAdultMedia(context, enabled)
+                    if (enabled) scope.launch(Dispatchers.IO) { StorageHub.cleanExpiredAdultFiles(context) }
+                })
+            }
         }
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(IosCard).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Download records", color = IosTextPrimary, fontWeight = FontWeight.SemiBold)
