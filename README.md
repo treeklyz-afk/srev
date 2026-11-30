@@ -2,9 +2,11 @@
 
 ## App screens and downloads
 
-The app now has four screens: **Extract** analyzes a media URL, **Formats** lists available video/audio/image formats, **Quality** confirms the selected stream and save folder, and **Downloads** shows saved jobs and their current progress. Use the Download Manager controls to pause (keep the partial file), resume, cancel, or remove jobs.
+The app includes **Extract**, **Formats**, **Quality**, and **Downloads** for the media workflow, plus an **Adult** provider hub and **Settings**. The Adult hub is disabled until the user explicitly confirms they are 18+ and legally permitted to view adult material. Consent is stored locally and can be revoked in Settings. Once consent is granted, provider homepages open in the external browser; users can copy a video URL and request yt-dlp analysis in the app.
 
 Downloads run as long-running WorkManager foreground work with a persistent notification and their job state is stored locally. They are designed to continue when the activity is closed or swiped away from Recents. Android can still stop work after the user force-stops the app, uninstalls it, disables its notifications/restrictions, or when system/network conditions intervene; on Android 13 and newer, allow notifications so download progress is visible. Resuming depends on the source supporting yt-dlp's partial-file continuation.
+
+Settings displays runtime versions and can clear inactive download records without deleting the saved media files. No official public developer API documentation was verified for XNXX or xHamster. Their direct media URLs use yt-dlp's built-in extractors when available and permitted; no unofficial scraper/API client is bundled. See [adult-source integration notes](docs/adult-source-integration.md).
 
 ## Build the Android APK
 

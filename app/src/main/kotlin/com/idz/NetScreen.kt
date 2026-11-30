@@ -3,7 +3,9 @@ package com.idz
 import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -24,6 +26,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -44,8 +48,12 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.OpenInBrowser
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -107,7 +115,18 @@ data class FetchedMediaBundle(
     val thumbnailUrl: String, val sourceUrl: String, val formats: List<StreamFormatRow>
 )
 
-private enum class AppScreen(val label: String) { EXTRACT("Extract"), FORMATS("Formats"), QUALITY("Quality"), MANAGER("Downloads") }
+private enum class AppScreen(val label: String) { EXTRACT("Extract"), FORMATS("Formats"), QUALITY("Quality"), MANAGER("Downloads"), ADULT("Adult"), SETTINGS("Settings") }
+
+/** Adult access is opt-in and stored only on this device; no provider page loads until consent is granted. */
+private object AdultAccess {
+    private const val PREFS = "idz_privacy_settings"
+    private const val CONSENT = "adult_access_consented"
+    fun isGranted(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(CONSENT, false)
+    fun setGranted(context: Context, granted: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(CONSENT, granted).putLong("adult_consent_updated_at", System.currentTimeMillis()).apply()
+    }
+}
 
 private fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "Size unknown"
@@ -138,6 +157,7 @@ private class DynamicMetadataController(private val context: Context) {
             }
             onLog("Checking yt-dlp update and analyzing media…")
             initialize()
+            // XNXX/xHamster direct links use yt-dlp's built-in extractors; no unofficial scraper/API client is embedded.
             val info = YoutubeDL.getInstance().getInfo(YoutubeDLRequest(url).addOption("--no-playlist"))
             val formats = info.formats.orEmpty().mapNotNull { f ->
                 val id = f.formatId ?: return@mapNotNull null
@@ -163,6 +183,7 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
     val scope = rememberCoroutineScope()
     val controller = remember { DynamicMetadataController(context) }
     var screen by remember { mutableStateOf(AppScreen.EXTRACT) }
+    var adultConsent by remember { mutableStateOf(AdultAccess.isGranted(context)) }
     var urlInput by remember { mutableStateOf("") }
     var statusText by remember { mutableStateOf(controller.statusLine()) }
     var extracting by remember { mutableStateOf(false) }
@@ -194,13 +215,17 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
         DownloadRepository.enqueue(context, job)
         jobs = DownloadRepository.all(context); Toast.makeText(context, "Download added to manager", Toast.LENGTH_SHORT).show(); screen = AppScreen.MANAGER
     }
+    fun openProvider(url: String) {
+        try { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+        catch (_: Exception) { Toast.makeText(context, "Browser app nahi mila", Toast.LENGTH_SHORT).show() }
+    }
 
     Scaffold(
         modifier = Modifier.fillMaxSize().background(IosBlack).statusBarsPadding(), containerColor = IosBlack,
         bottomBar = { NavigationBar(containerColor = IosCard, modifier = Modifier.navigationBarsPadding()) {
-            AppScreen.entries.forEach { tab ->
-                val icon = when (tab) { AppScreen.EXTRACT -> Icons.Rounded.Analytics; AppScreen.FORMATS -> Icons.Rounded.VideoLibrary; AppScreen.QUALITY -> Icons.Rounded.Download; AppScreen.MANAGER -> Icons.Rounded.QueuePlayNext }
-                NavigationBarItem(selected = screen == tab, onClick = { screen = tab }, icon = { Icon(icon, contentDescription = null) }, label = { Text(tab.label, fontSize = 10.sp) })
+            listOf(AppScreen.EXTRACT, AppScreen.FORMATS, AppScreen.MANAGER, AppScreen.ADULT, AppScreen.SETTINGS).forEach { tab ->
+                val icon = when (tab) { AppScreen.EXTRACT -> Icons.Rounded.Analytics; AppScreen.FORMATS -> Icons.Rounded.VideoLibrary; AppScreen.MANAGER -> Icons.Rounded.QueuePlayNext; AppScreen.ADULT -> Icons.Rounded.Shield; AppScreen.SETTINGS -> Icons.Rounded.Settings; else -> Icons.Rounded.Download }
+                NavigationBarItem(selected = screen == tab || (tab == AppScreen.FORMATS && screen == AppScreen.QUALITY), onClick = { screen = tab }, icon = { Icon(icon, contentDescription = null) }, label = { Text(tab.label, fontSize = 10.sp) })
             }
         } }
     ) { padding ->
@@ -218,6 +243,26 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
                     onResume = { DownloadRepository.resume(context, it); jobs = DownloadRepository.all(context) },
                     onCancel = { DownloadRepository.cancel(context, it); jobs = DownloadRepository.all(context) },
                     onRemove = { DownloadRepository.remove(context, it); jobs = DownloadRepository.all(context) })
+                AppScreen.ADULT -> if (adultConsent) AdultHubScreen(
+                    onOpenProvider = ::openProvider,
+                    onAnalyzeClipboard = {
+                        val text = (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).primaryClip?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
+                        if (text.startsWith("https://") || text.startsWith("http://")) { urlInput = text; screen = AppScreen.EXTRACT }
+                        else Toast.makeText(context, "Pehle browser se video link copy karein", Toast.LENGTH_SHORT).show()
+                    }
+                ) else AdultConsentScreen(
+                    onConsent = { AdultAccess.setGranted(context, true); adultConsent = true },
+                    onDecline = { screen = AppScreen.EXTRACT }
+                )
+                AppScreen.SETTINGS -> SettingsScreen(
+                    adultConsent = adultConsent,
+                    runtimeText = controller.statusLine(),
+                    onRevokeConsent = { AdultAccess.setGranted(context, false); adultConsent = false; screen = AppScreen.EXTRACT },
+                    onClearHistory = {
+                        DownloadRepository.all(context).filter { it.status !in listOf("Downloading", "Queued", "Paused") }.forEach { DownloadRepository.remove(context, it.id) }
+                        jobs = DownloadRepository.all(context)
+                    }
+                )
             }
         }
     }
@@ -315,6 +360,79 @@ private fun DownloadManagerScreen(jobs: List<DownloadJob>, onPause: (String) -> 
             }
         }
     }
+}
+
+@Composable
+private fun AdultConsentScreen(onConsent: () -> Unit, onDecline: () -> Unit) {
+    Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+        Icon(Icons.Rounded.Shield, contentDescription = null, tint = IosOrange, modifier = Modifier.size(52.dp))
+        Spacer(Modifier.height(14.dp))
+        Text("Adult content is off by default", color = IosTextPrimary, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(8.dp))
+        Text("Continue only if you are at least 18 and legally allowed to view adult material where you live. This is self-attestation, not age verification. Provider pages will not open until you explicitly consent. Your choice is stored locally on this device; each provider may apply its own age checks.", color = IosTextSecondary, fontSize = 14.sp)
+        Spacer(Modifier.height(18.dp))
+        Button(onClick = onConsent, modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(14.dp), colors = ButtonDefaults.buttonColors(containerColor = IosBlue)) {
+            Icon(Icons.Rounded.CheckCircle, null); Spacer(Modifier.width(8.dp)); Text("I am 18+ — Continue", fontWeight = FontWeight.Bold)
+        }
+        TextButton(onClick = onDecline) { Text("Not now", color = IosTextSecondary) }
+    }
+}
+
+@Composable
+private fun AdultHubScreen(onOpenProvider: (String) -> Unit, onAnalyzeClipboard: () -> Unit) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(IosCard).border(1.dp, IosBorder, RoundedCornerShape(20.dp)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Adult sources", color = IosTextPrimary, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+            Text("Consent is enabled on this device. Choose a source to open its own website in your browser. IDZ does not host, proxy, or automatically fetch an adult-content feed.", color = IosTextSecondary, fontSize = 13.sp)
+        }
+        Button(onClick = { onOpenProvider("https://www.xnxx.com/") }, modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(14.dp), colors = ButtonDefaults.buttonColors(containerColor = IosBlue)) {
+            Icon(Icons.Rounded.OpenInBrowser, null); Spacer(Modifier.width(8.dp)); Text("Open XNXX website")
+        }
+        Button(onClick = { onOpenProvider("https://xhamster.com/") }, modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(14.dp), colors = ButtonDefaults.buttonColors(containerColor = IosBlue)) {
+            Icon(Icons.Rounded.OpenInBrowser, null); Spacer(Modifier.width(8.dp)); Text("Open xHamster website")
+        }
+        Surface(onClick = onAnalyzeClipboard, shape = RoundedCornerShape(16.dp), color = IosCard) {
+            Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.ContentPaste, null, tint = IosGreen); Spacer(Modifier.width(10.dp))
+                Column { Text("Analyze copied video link", color = IosTextPrimary, fontWeight = FontWeight.SemiBold); Text("Uses the bundled yt-dlp extractor where supported", color = IosTextSecondary, fontSize = 12.sp) }
+            }
+        }
+        Text("No official public developer API was verified for these sources. Direct video URLs are handled by yt-dlp's built-in extractors when the source permits access. Respect site rules, copyright, local law, and creator rights.", color = IosTextSecondary, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun SettingsScreen(adultConsent: Boolean, runtimeText: String, onRevokeConsent: () -> Unit, onClearHistory: () -> Unit) {
+    val context = LocalContext.current
+    var confirmClear by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Settings", color = IosTextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(IosCard).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Media runtime", color = IosTextPrimary, fontWeight = FontWeight.SemiBold)
+            Text(runtimeText, color = IosGreen, fontSize = 13.sp)
+            Text("Adult sites are opened in the external browser; app analysis uses yt-dlp on pasted links.", color = IosTextSecondary, fontSize = 12.sp)
+        }
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(IosCard).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Adult-content access", color = IosTextPrimary, fontWeight = FontWeight.SemiBold)
+            Text(if (adultConsent) "Enabled · consent saved locally" else "Disabled · consent required before provider pages open", color = IosTextSecondary, fontSize = 12.sp)
+            if (adultConsent) TextButton(onClick = onRevokeConsent) { Text("Revoke consent and disable", color = IosRed) }
+        }
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(IosCard).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Download records", color = IosTextPrimary, fontWeight = FontWeight.SemiBold)
+            Text("Clear finished, failed, cancelled, and paused records. Saved media files are not deleted.", color = IosTextSecondary, fontSize = 12.sp)
+            TextButton(onClick = { confirmClear = true }) { Text("Clear inactive records", color = IosOrange) }
+        }
+    }
+    if (confirmClear) AlertDialog(
+        onDismissRequest = { confirmClear = false },
+        title = { Text("Clear inactive records?") },
+        text = { Text("This removes inactive entries from the download manager. Saved media files stay on your device.") },
+        confirmButton = { TextButton(onClick = { onClearHistory(); confirmClear = false; Toast.makeText(context, "Inactive records cleared; saved files kept", Toast.LENGTH_SHORT).show() }) { Text("Clear") } },
+        dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("Cancel") } },
+        containerColor = IosCard,
+        titleContentColor = IosTextPrimary,
+        textContentColor = IosTextSecondary
+    )
 }
 
 @Composable
