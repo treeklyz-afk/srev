@@ -25,6 +25,46 @@ private const val JOBS_KEY = "jobs"
 private const val CHANNEL_ID = "idz_downloads"
 private const val CHANNEL_NAME = "Downloads"
 private const val NOTIFICATION_ID_BASE = 4100
+internal const val EMBEDDED_YTDLP_VERSION = "2026.11.23"
+
+internal object MediaRuntime {
+    @Volatile private var initialized = false
+
+    fun displayedVersion(context: Context): String {
+        val installed = YoutubeDL.version(context.applicationContext)
+        return if (installed != null && compareTags(installed, EMBEDDED_YTDLP_VERSION) > 0) installed
+        else EMBEDDED_YTDLP_VERSION
+    }
+
+    @Synchronized
+    fun initialize(context: Context) {
+        if (initialized) return
+        val appContext = context.applicationContext
+        val savedVersion = YoutubeDL.version(appContext)
+        val cachedBinary = File(
+            appContext.noBackupFilesDir,
+            "${YoutubeDL.baseName}/${YoutubeDL.ytdlpDirName}/${YoutubeDL.ytdlpBin}"
+        )
+        if (savedVersion.isNullOrBlank() || compareTags(savedVersion, EMBEDDED_YTDLP_VERSION) <= 0) {
+            cachedBinary.delete()
+        }
+        YoutubeDL.getInstance().init(appContext)
+        FFmpeg.getInstance().init(appContext)
+        // The packaged script is usable offline; this best-effort update also refreshes existing installations.
+        runCatching { YoutubeDL.getInstance().updateYoutubeDL(appContext, YoutubeDL.UpdateChannel.STABLE) }
+        initialized = true
+    }
+
+    private fun compareTags(first: String, second: String): Int {
+        val left = Regex("\\d+").findAll(first).map { it.value.toIntOrNull() ?: 0 }.toList()
+        val right = Regex("\\d+").findAll(second).map { it.value.toIntOrNull() ?: 0 }.toList()
+        for (index in 0 until maxOf(left.size, right.size)) {
+            val comparison = (left.getOrElse(index) { 0 }).compareTo(right.getOrElse(index) { 0 })
+            if (comparison != 0) return comparison
+        }
+        return 0
+    }
+}
 
 internal data class DownloadJob(
     val id: String = UUID.randomUUID().toString(),
@@ -147,8 +187,7 @@ internal class MediaDownloadWorker(context: Context, params: WorkerParameters) :
         try {
             DownloadRepository.update(appContext, jobId) { it.copy(status = "Downloading", progressText = "Starting download", error = "") }
             setForeground(createForegroundInfo(job, "Starting download", 0))
-            YoutubeDL.getInstance().init(appContext)
-            FFmpeg.getInstance().init(appContext)
+            MediaRuntime.initialize(appContext)
             val folder = StorageHub.folderFor(job.category)
             val prefix = safeFilename(job.title).take(32).ifBlank { "IDZ_Media" }
             val start = System.currentTimeMillis()

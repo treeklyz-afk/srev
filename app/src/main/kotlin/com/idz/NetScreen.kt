@@ -77,7 +77,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
-import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
@@ -128,14 +127,8 @@ internal object StorageHub {
 }
 
 private class DynamicMetadataController(private val context: Context) {
-    @Volatile private var ready = false
-    fun statusLine() = if (ready) "yt-dlp · Python · QuickJS · FFmpeg ready" else "Android media tools bundled"
-    private fun initialize() {
-        if (ready) return
-        YoutubeDL.getInstance().init(context.applicationContext)
-        FFmpeg.getInstance().init(context.applicationContext)
-        ready = true
-    }
+    fun statusLine() = "yt-dlp ${MediaRuntime.displayedVersion(context)} · Python · QuickJS · FFmpeg"
+    private fun initialize() = MediaRuntime.initialize(context)
     suspend fun inspectUrl(url: String, onLog: (String) -> Unit): Result<FetchedMediaBundle> = withContext(Dispatchers.IO) {
         try {
             val lower = url.lowercase(Locale.ROOT)
@@ -143,7 +136,8 @@ private class DynamicMetadataController(private val context: Context) {
                 val ext = lower.substringAfterLast('.').substringBefore('?')
                 return@withContext Result.success(FetchedMediaBundle("Image_${System.currentTimeMillis()}", "Direct media", "Image", url, url, listOf(StreamFormatRow("img_direct", ext, "Original ${ext.uppercase()}", 0, "Original", "none", MediaTypeTag.IMAGE, url))))
             }
-            initialize(); onLog("Reading media information and available formats…")
+            onLog("Checking yt-dlp update and analyzing media…")
+            initialize()
             val info = YoutubeDL.getInstance().getInfo(YoutubeDLRequest(url).addOption("--no-playlist"))
             val formats = info.formats.orEmpty().mapNotNull { f ->
                 val id = f.formatId ?: return@mapNotNull null
