@@ -64,7 +64,9 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -84,6 +86,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
@@ -93,6 +96,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private val IosBlack = Color(0xFF000000)
 private val IosCard = Color(0xFF1C1C1E)
@@ -143,6 +147,12 @@ internal object StorageHub {
     }
     fun folderFor(tag: MediaTypeTag): File = initIdzFolders()[tag] ?: initIdzFolders()[MediaTypeTag.OTHER]!!
     fun refreshGallery(context: Context, file: File) = android.media.MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), null, null)
+    fun offlineMediaFiles(): List<File> {
+        val mediaExtensions = setOf("mp4", "m4v", "mkv", "webm", "mov", "3gp", "ts", "mp3", "m4a", "aac", "opus", "ogg", "wav", "jpg", "jpeg", "png", "webp", "gif")
+        return initIdzFolders().values.flatMap { folder ->
+            folder.listFiles().orEmpty().filter { it.isFile && it.extension.lowercase(Locale.ROOT) in mediaExtensions }
+        }.sortedByDescending { it.lastModified() }
+    }
 }
 
 private class DynamicMetadataController(private val context: Context) {
@@ -219,6 +229,18 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
         try { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
         catch (_: Exception) { Toast.makeText(context, "Browser app nahi mila", Toast.LENGTH_SHORT).show() }
     }
+    fun openOfflineFile(file: File) {
+        if (!file.isFile) { Toast.makeText(context, "Offline file ab available nahi hai", Toast.LENGTH_SHORT).show(); return }
+        try {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
+            val mime = when (file.extension.lowercase(Locale.ROOT)) {
+                "mp3", "m4a", "aac", "opus", "ogg", "wav" -> "audio/*"
+                "jpg", "jpeg", "png", "webp", "gif" -> "image/*"
+                else -> "video/*"
+            }
+            context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+        } catch (_: Exception) { Toast.makeText(context, "Compatible offline player nahi mila", Toast.LENGTH_SHORT).show() }
+    }
 
     Scaffold(
         modifier = Modifier.fillMaxSize().background(IosBlack).statusBarsPadding(), containerColor = IosBlack,
@@ -245,6 +267,9 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
                     onRemove = { DownloadRepository.remove(context, it); jobs = DownloadRepository.all(context) })
                 AppScreen.ADULT -> if (adultConsent) AdultHubScreen(
                     onOpenProvider = ::openProvider,
+                    hasStorageAccess = hasStorageAccess,
+                    onRequestStorageAccess = onRequestStorageAccess,
+                    onPlayOffline = ::openOfflineFile,
                     onAnalyzeClipboard = {
                         val text = (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).primaryClip?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
                         if (text.startsWith("https://") || text.startsWith("http://")) { urlInput = text; screen = AppScreen.EXTRACT }
@@ -257,6 +282,7 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
                 AppScreen.SETTINGS -> SettingsScreen(
                     adultConsent = adultConsent,
                     runtimeText = controller.statusLine(),
+                    onEnableAdult = { screen = AppScreen.ADULT },
                     onRevokeConsent = { AdultAccess.setGranted(context, false); adultConsent = false; screen = AppScreen.EXTRACT },
                     onClearHistory = {
                         DownloadRepository.all(context).filter { it.status !in listOf("Downloading", "Queued", "Paused") }.forEach { DownloadRepository.remove(context, it.id) }
@@ -379,7 +405,17 @@ private fun AdultConsentScreen(onConsent: () -> Unit, onDecline: () -> Unit) {
 }
 
 @Composable
-private fun AdultHubScreen(onOpenProvider: (String) -> Unit, onAnalyzeClipboard: () -> Unit) {
+private fun AdultHubScreen(
+    onOpenProvider: (String) -> Unit,
+    hasStorageAccess: Boolean,
+    onRequestStorageAccess: () -> Unit,
+    onPlayOffline: (File) -> Unit,
+    onAnalyzeClipboard: () -> Unit
+) {
+    var offlineFiles by remember { mutableStateOf(emptyList<File>()) }
+    LaunchedEffect(hasStorageAccess) {
+        offlineFiles = if (hasStorageAccess) withContext(Dispatchers.IO) { StorageHub.offlineMediaFiles() } else emptyList()
+    }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(IosCard).border(1.dp, IosBorder, RoundedCornerShape(20.dp)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Adult sources", color = IosTextPrimary, fontSize = 21.sp, fontWeight = FontWeight.Bold)
@@ -397,14 +433,45 @@ private fun AdultHubScreen(onOpenProvider: (String) -> Unit, onAnalyzeClipboard:
                 Column { Text("Analyze copied video link", color = IosTextPrimary, fontWeight = FontWeight.SemiBold); Text("Uses the bundled yt-dlp extractor where supported", color = IosTextSecondary, fontSize = 12.sp) }
             }
         }
+        Text("Offline library", color = IosTextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Text("These are media files already saved under Idz/. They open locally and do not need a network connection. Live site pages, search, and new downloads still need internet.", color = IosTextSecondary, fontSize = 12.sp)
+        if (!hasStorageAccess) {
+            Surface(onClick = onRequestStorageAccess, shape = RoundedCornerShape(16.dp), color = IosCard) {
+                Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.FolderOpen, null, tint = IosOrange); Spacer(Modifier.width(10.dp)); Text("Allow storage access to list offline media", color = IosTextPrimary, fontSize = 13.sp)
+                }
+            }
+        } else if (offlineFiles.isEmpty()) {
+            Text("No saved media found yet. Download a file first to use it offline.", color = IosTextSecondary, fontSize = 13.sp)
+        } else {
+            offlineFiles.take(50).forEach { file ->
+                Surface(onClick = { onPlayOffline(file) }, shape = RoundedCornerShape(14.dp), color = IosCard) {
+                    Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.VideoLibrary, null, tint = IosGreen); Spacer(Modifier.width(10.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(file.name, color = IosTextPrimary, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("${formatBytes(file.length())} · ${file.parentFile?.name ?: "Idz"}", color = IosTextSecondary, fontSize = 11.sp)
+                        }
+                        Icon(Icons.Rounded.PlayArrow, "Play offline", tint = IosBlue)
+                    }
+                }
+            }
+        }
         Text("No official public developer API was verified for these sources. Direct video URLs are handled by yt-dlp's built-in extractors when the source permits access. Respect site rules, copyright, local law, and creator rights.", color = IosTextSecondary, fontSize = 12.sp)
     }
 }
 
 @Composable
-private fun SettingsScreen(adultConsent: Boolean, runtimeText: String, onRevokeConsent: () -> Unit, onClearHistory: () -> Unit) {
+private fun SettingsScreen(
+    adultConsent: Boolean,
+    runtimeText: String,
+    onEnableAdult: () -> Unit,
+    onRevokeConsent: () -> Unit,
+    onClearHistory: () -> Unit
+) {
     val context = LocalContext.current
     var confirmClear by remember { mutableStateOf(false) }
+    var maxFragments by remember { mutableStateOf(DownloadPreferences.maxFragments(context).toFloat()) }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Settings", color = IosTextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(IosCard).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -414,8 +481,24 @@ private fun SettingsScreen(adultConsent: Boolean, runtimeText: String, onRevokeC
         }
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(IosCard).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Adult-content access", color = IosTextPrimary, fontWeight = FontWeight.SemiBold)
-            Text(if (adultConsent) "Enabled · consent saved locally" else "Disabled · consent required before provider pages open", color = IosTextSecondary, fontSize = 12.sp)
-            if (adultConsent) TextButton(onClick = onRevokeConsent) { Text("Revoke consent and disable", color = IosRed) }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Column(Modifier.weight(1f)) {
+                    Text(if (adultConsent) "Enabled" else "Disabled", color = IosTextPrimary, fontWeight = FontWeight.SemiBold)
+                    Text("Enable opens the 18+ consent gate; disabling blocks provider entry again.", color = IosTextSecondary, fontSize = 12.sp)
+                }
+                Switch(checked = adultConsent, onCheckedChange = { enabled -> if (enabled) onEnableAdult() else onRevokeConsent() })
+            }
+        }
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(IosCard).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Segmented download speed", color = IosTextPrimary, fontWeight = FontWeight.SemiBold)
+            Text("${maxFragments.roundToInt()} concurrent fragments (1–16)", color = IosGreen, fontSize = 13.sp)
+            Slider(
+                value = maxFragments,
+                onValueChange = { value -> maxFragments = value; DownloadPreferences.setMaxFragments(context, value.roundToInt()) },
+                valueRange = 1f..16f,
+                steps = 14
+            )
+            Text("Used by yt-dlp for segmented HLS/DASH media where supported. Higher values may use more bandwidth, battery, or source-server capacity; direct-file speeds are not guaranteed to change.", color = IosTextSecondary, fontSize = 12.sp)
         }
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(IosCard).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Download records", color = IosTextPrimary, fontWeight = FontWeight.SemiBold)

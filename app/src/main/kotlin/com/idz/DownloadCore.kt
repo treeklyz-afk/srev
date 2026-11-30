@@ -66,6 +66,18 @@ internal object MediaRuntime {
     }
 }
 
+/** Persisted download-engine preferences. Fragment parallelism applies to segmented HLS/DASH sources. */
+internal object DownloadPreferences {
+    private const val PREFS = "idz_download_settings"
+    private const val MAX_FRAGMENTS = "max_fragments"
+    fun maxFragments(context: Context): Int = context.applicationContext
+        .getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(MAX_FRAGMENTS, 8).coerceIn(1, 16)
+    fun setMaxFragments(context: Context, value: Int) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putInt(MAX_FRAGMENTS, value.coerceIn(1, 16)).apply()
+    }
+}
+
 internal data class DownloadJob(
     val id: String = UUID.randomUUID().toString(),
     val title: String,
@@ -208,7 +220,9 @@ internal class MediaDownloadWorker(context: Context, params: WorkerParameters) :
                 return@withContext Result.success()
             }
             val template = "${folder.absolutePath}/${prefix}_${job.id.take(8)}_%(title).50s.%(ext)s"
-            val request = YoutubeDLRequest(job.sourceUrl).addOption("--no-playlist").addOption("--newline").addOption("--continue").addOption("-o", template)
+            val request = YoutubeDLRequest(job.sourceUrl).addOption("--no-playlist").addOption("--newline").addOption("--continue")
+                .addOption("--concurrent-fragments", DownloadPreferences.maxFragments(appContext).toString())
+                .addOption("-o", template)
             when {
                 job.formatId == "bestaudio" -> request.addOption("-x").addOption("--audio-format", "mp3").addOption("--audio-quality", "0")
                 job.category == MediaTypeTag.VIDEO && job.audioCodec == "none" -> request.addOption("-f", "${job.formatId}+bestaudio/best").addOption("--merge-output-format", "mp4")
