@@ -21,7 +21,6 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import androidx.activity.OnBackPressedCallback
 import java.util.Locale
 
 /** Displays the provider's own page/player; does not extract, decrypt, or save its protected streams. */
@@ -44,14 +43,6 @@ class XHamsterActivity : Activity() {
         window.statusBarColor = Color.BLACK
         window.navigationBarColor = Color.BLACK
         buildPage()
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (customVideoView != null) hideCustomVideoView()
-                else if (webView.canGoBack()) webView.goBack()
-                else finish()
-            }
-        })
-
         if (savedInstanceState == null) {
             webView.loadUrl(XHamsterWebPolicy.HOME_URL)
         } else {
@@ -138,6 +129,13 @@ class XHamsterActivity : Activity() {
         window.decorView.systemUiVisibility = previousSystemUiVisibility
         customVideoCallback?.onCustomViewHidden()
         customVideoCallback = null
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (customVideoView != null) hideCustomVideoView()
+        else if (::webView.isInitialized && webView.canGoBack()) webView.goBack()
+        else super.onBackPressed()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
