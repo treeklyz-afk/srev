@@ -1,7 +1,8 @@
-# Settings and offline feature status
+# Home, settings, and offline feature status
 
 ## Working in this staged update
 
+- Home feed that uses yt-dlp's YouTube `ytsearch` for an initial popular-videos query and user searches. A user may paste a video-page URL from a supported extractor to add a result card. Tapping a card asks yt-dlp for a stream and plays it in the Media3 in-app player when one muxed audio/video format is available. This is not a universal search API for every yt-dlp-supported site; DRM, separate audio/video-only formats, extractor failures, or site changes can prevent in-app playback.
 - Adult access switch in Settings. Enabling routes through an 18+ self-attestation screen; declining leaves access off. Consent is stored locally, can be revoked, and gates the Adult provider hub and its offline library. Revoking consent cancels queued, running, and paused adult-source download jobs.
 - Fragment concurrency slider from 1 to 16. The selected value is saved in SharedPreferences and passed to yt-dlp as `--concurrent-fragments`. This applies to segmented HLS/DASH sources where supported; it cannot make every direct-file or network-bound download faster.
 - Offline library that scans already-saved files in `Idz/Video`, `Idz/Audio`, `Idz/Image`, and `Idz/Files`, plus adult-source media in `/storage/emulated/0/.xoo`. Files open through a non-exported FileProvider with read-only URI permission. The library requires storage access and Adult consent in this app.

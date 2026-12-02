@@ -30,6 +30,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Analytics
@@ -51,6 +52,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.AlertDialog
@@ -69,7 +71,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -88,6 +93,13 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
+import androidx.media3.common.MediaItem
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
@@ -119,7 +131,17 @@ data class FetchedMediaBundle(
     val thumbnailUrl: String, val sourceUrl: String, val formats: List<StreamFormatRow>
 )
 
-private enum class AppScreen(val label: String) { EXTRACT("Extract"), FORMATS("Formats"), QUALITY("Quality"), MANAGER("Downloads"), ADULT("Adult"), SETTINGS("Settings") }
+private data class HomeVideo(
+    val title: String,
+    val uploader: String,
+    val url: String,
+    val thumbnail: String,
+    val durationSeconds: Int
+)
+
+private data class ActivePlayback(val title: String, val url: String, val headers: Map<String, String>)
+
+private enum class AppScreen(val label: String) { HOME("Home"), EXTRACT("Extract"), FORMATS("Formats"), QUALITY("Quality"), MANAGER("Downloads"), ADULT("Adult"), SETTINGS("Settings") }
 
 private fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "Size unknown"
@@ -196,12 +218,13 @@ private class DynamicMetadataController(private val context: Context) {
     }
 }
 
+@OptIn(UnstableApi::class)
 @Composable
 fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val controller = remember { DynamicMetadataController(context) }
-    var screen by remember { mutableStateOf(AppScreen.EXTRACT) }
+    var screen by remember { mutableStateOf(AppScreen.HOME) }
     var adultConsent by remember { mutableStateOf(AdultAccess.isGranted(context)) }
     var urlInput by remember { mutableStateOf("") }
     var statusText by remember { mutableStateOf(controller.statusLine()) }
@@ -211,6 +234,11 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
     var filter by remember { mutableStateOf(MediaTypeTag.ALL) }
     var selectedFormat by remember { mutableStateOf<StreamFormatRow?>(null) }
     var jobs by remember { mutableStateOf(DownloadRepository.all(context)) }
+    var homeQuery by remember { mutableStateOf("popular videos") }
+    var homeVideos by remember { mutableStateOf(emptyList<HomeVideo>()) }
+    var homeLoading by remember { mutableStateOf(false) }
+    var homeMessage by remember { mutableStateOf("Loading videos from YouTube search…") }
+    var activePlayback by remember { mutableStateOf<ActivePlayback?>(null) }
     val notifyPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     LaunchedEffect(hasStorageAccess) {
@@ -236,6 +264,93 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
                 .onFailure { extractLog = "Analysis failed"; Toast.makeText(context, "Extract failed: ${it.message}", Toast.LENGTH_LONG).show() }
         }
     }
+    fun searchHome(rawQuery: String = homeQuery) {
+        val query = rawQuery.trim()
+        if (query.isBlank()) return
+        homeQuery = query
+        if (query.startsWith("http://", true) || query.startsWith("https://", true)) {
+            if (AdultAccess.isAdultUrl(query) && !adultConsent) {
+                screen = AppScreen.ADULT
+                Toast.makeText(context, "Adult URL use karne se pehle consent enable karein", Toast.LENGTH_LONG).show()
+                return
+            }
+            scope.launch {
+                homeLoading = true
+                homeMessage = "Checking this link with yt-dlp…"
+                val result = controller.inspectUrl(query) { homeMessage = it }
+                homeLoading = false
+                result.onSuccess { media ->
+                    homeVideos = listOf(HomeVideo(media.title, media.uploader, media.sourceUrl, media.thumbnailUrl, 0))
+                    homeMessage = "Link supported. Tap its card to try in-app playback."
+                }.onFailure { error -> homeMessage = "yt-dlp couldn't extract this link: ${error.message ?: "unsupported or unavailable"}" }
+            }
+            return
+        }
+        scope.launch {
+            homeLoading = true
+            homeMessage = "Searching YouTube with yt-dlp…"
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    MediaRuntime.initialize(context)
+                    val request = YoutubeDLRequest("ytsearch12:$query")
+                        .addOption("--flat-playlist").addOption("--dump-json")
+                        .addOption("--skip-download").addOption("--no-warnings")
+                    val response = YoutubeDL.getInstance().execute(request)
+                    if (response.exitCode != 0) error(response.err.ifBlank { "yt-dlp exited with code ${response.exitCode}" })
+                    response.out.lineSequence().mapNotNull { line -> runCatching {
+                        val item = org.json.JSONObject(line)
+                        val id = item.optString("id")
+                        val url = item.optString("webpage_url").ifBlank {
+                            item.optString("url").let { candidate ->
+                                if (candidate.startsWith("http")) candidate else if (id.isNotBlank()) "https://www.youtube.com/watch?v=$id" else ""
+                            }
+                        }
+                        if (url.isBlank()) return@runCatching null
+                        val thumbs = item.optJSONArray("thumbnails")
+                        val thumb = item.optString("thumbnail").ifBlank {
+                            thumbs?.let { values -> if (values.length() > 0) values.optJSONObject(values.length() - 1)?.optString("url").orEmpty() else "" }.orEmpty()
+                        }
+                        HomeVideo(item.optString("title").ifBlank { "Untitled video" }, item.optString("uploader").ifBlank { item.optString("channel", "YouTube") }, url, thumb, item.optDouble("duration", 0.0).toInt().coerceAtLeast(0))
+                    }.getOrNull() }.toList()
+                }
+            }
+            homeLoading = false
+            result.onSuccess { videos ->
+                homeVideos = videos
+                homeMessage = if (videos.isEmpty()) "No videos found. Try another search or paste a supported video link." else "${videos.size} results · tap a card to play"
+            }.onFailure { error ->
+                homeMessage = "Search failed: ${error.message ?: "check internet or try a video link"}"
+                Toast.makeText(context, homeMessage, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+    fun playHomeVideo(video: HomeVideo) {
+        if (AdultAccess.isAdultUrl(video.url) && !adultConsent) {
+            screen = AppScreen.ADULT
+            Toast.makeText(context, "Adult playback se pehle consent enable karein", Toast.LENGTH_LONG).show()
+            return
+        }
+        scope.launch {
+            homeMessage = "Preparing playable stream with yt-dlp…"
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    MediaRuntime.initialize(context)
+                    val info = YoutubeDL.getInstance().getInfo(YoutubeDLRequest(video.url).addOption("--no-playlist"))
+                    val playable = info.formats.orEmpty()
+                        .filter { !it.url.isNullOrBlank() && it.vcodec != "none" && it.acodec != "none" }
+                        .maxByOrNull { it.height }
+                        ?: error("This source has no single audio+video stream supported by the in-app player")
+                    ActivePlayback(video.title, playable.url!!, playable.httpHeaders ?: info.httpHeaders.orEmpty())
+                }
+            }
+            result.onSuccess { activePlayback = it; homeMessage = "Playing ${video.title}" }
+                .onFailure { error ->
+                    homeMessage = "Playback unavailable: ${error.message ?: "unsupported stream"}"
+                    Toast.makeText(context, homeMessage, Toast.LENGTH_LONG).show()
+                }
+        }
+    }
+    LaunchedEffect(Unit) { searchHome("popular videos") }
     fun addDownload(format: StreamFormatRow) {
         if (!hasStorageAccess) { onRequestStorageAccess(); Toast.makeText(context, "Storage permission allow karke dobara start karein", Toast.LENGTH_LONG).show(); return }
         val media = bundle ?: return
@@ -264,9 +379,9 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
     Scaffold(
         modifier = Modifier.fillMaxSize().background(IosBlack).statusBarsPadding(), containerColor = IosBlack,
         bottomBar = { NavigationBar(containerColor = IosCard, modifier = Modifier.navigationBarsPadding()) {
-            listOf(AppScreen.EXTRACT, AppScreen.FORMATS, AppScreen.MANAGER, AppScreen.ADULT, AppScreen.SETTINGS).forEach { tab ->
-                val icon = when (tab) { AppScreen.EXTRACT -> Icons.Rounded.Analytics; AppScreen.FORMATS -> Icons.Rounded.VideoLibrary; AppScreen.MANAGER -> Icons.Rounded.QueuePlayNext; AppScreen.ADULT -> Icons.Rounded.Shield; AppScreen.SETTINGS -> Icons.Rounded.Settings; else -> Icons.Rounded.Download }
-                NavigationBarItem(selected = screen == tab || (tab == AppScreen.FORMATS && screen == AppScreen.QUALITY), onClick = { screen = tab }, icon = { Icon(icon, contentDescription = null) }, label = { Text(tab.label, fontSize = 10.sp) })
+            listOf(AppScreen.HOME, AppScreen.EXTRACT, AppScreen.MANAGER, AppScreen.ADULT, AppScreen.SETTINGS).forEach { tab ->
+                val icon = when (tab) { AppScreen.HOME -> Icons.Rounded.Home; AppScreen.EXTRACT -> Icons.Rounded.Analytics; AppScreen.MANAGER -> Icons.Rounded.QueuePlayNext; AppScreen.ADULT -> Icons.Rounded.Shield; AppScreen.SETTINGS -> Icons.Rounded.Settings; else -> Icons.Rounded.Download }
+                NavigationBarItem(selected = screen == tab, onClick = { screen = tab }, icon = { Icon(icon, contentDescription = null) }, label = { Text(tab.label, fontSize = 10.sp) })
             }
         } }
     ) { padding ->
@@ -276,6 +391,7 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
                 if (!hasStorageAccess) IconButton(onClick = onRequestStorageAccess) { Icon(Icons.Rounded.FolderOpen, contentDescription = "Allow storage access", tint = IosOrange) }
             }
             when (screen) {
+                AppScreen.HOME -> HomeScreen(homeQuery, { homeQuery = it }, homeVideos, homeLoading, homeMessage, { searchHome() }, { playHomeVideo(it) })
                 AppScreen.EXTRACT -> ExtractScreen(urlInput, { urlInput = it }, extracting, extractLog, bundle, hasStorageAccess, onRequestStorageAccess, { extract() })
                 AppScreen.FORMATS -> FormatScreen(bundle, filter, { filter = it }, { format -> selectedFormat = format; screen = AppScreen.QUALITY }, { screen = AppScreen.EXTRACT })
                 AppScreen.QUALITY -> QualityScreen(bundle, selectedFormat, { selectedFormat = it }, { selectedFormat?.let(::addDownload) }, { screen = AppScreen.FORMATS })
@@ -314,6 +430,107 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
                     }
                 )
             }
+        }
+    }
+    activePlayback?.let { playback -> HomePlayerDialog(playback, onClose = { activePlayback = null }) }
+}
+
+@Composable
+private fun HomeScreen(
+    query: String,
+    onQuery: (String) -> Unit,
+    videos: List<HomeVideo>,
+    loading: Boolean,
+    message: String,
+    onSearch: () -> Unit,
+    onPlay: (HomeVideo) -> Unit
+) {
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(IosCard).padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Discover videos", color = IosTextPrimary, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+                Text("Search YouTube via yt-dlp, or paste a video-page URL from a supported site. A site must expose a playable, non-DRM stream for in-app playback.", color = IosTextSecondary, fontSize = 12.sp)
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = onQuery,
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    placeholder = { Text("Search videos or paste a URL", color = IosTextSecondary) },
+                    leadingIcon = { Icon(Icons.Rounded.Search, null, tint = IosBlue) },
+                    colors = OutlinedTextFieldDefaults.colors(focusedContainerColor = IosElevated, unfocusedContainerColor = IosElevated, focusedBorderColor = IosBlue, unfocusedBorderColor = Color.Transparent, focusedTextColor = IosTextPrimary, unfocusedTextColor = IosTextPrimary, cursorColor = IosBlue)
+                )
+                Button(onClick = onSearch, enabled = !loading, modifier = Modifier.fillMaxWidth().height(46.dp), shape = RoundedCornerShape(14.dp), colors = ButtonDefaults.buttonColors(containerColor = IosBlue)) {
+                    Icon(Icons.Rounded.Search, null); Spacer(Modifier.width(8.dp)); Text(if (loading) "Loading videos…" else "Search / load videos")
+                }
+            }
+        }
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                Text("For You", color = IosTextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text(message, color = IosTextSecondary, fontSize = 12.sp)
+                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = IosBlue)
+            }
+        }
+        items(videos, key = { it.url }) { video ->
+            Surface(onClick = { onPlay(video) }, shape = RoundedCornerShape(18.dp), color = IosCard) {
+                Column(Modifier.fillMaxWidth().border(1.dp, IosBorder, RoundedCornerShape(18.dp)).padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (video.thumbnail.isNotBlank()) {
+                        Box(Modifier.fillMaxWidth().height(190.dp).clip(RoundedCornerShape(13.dp))) {
+                            AsyncImage(model = video.thumbnail, contentDescription = "${video.title} thumbnail", modifier = Modifier.fillMaxSize())
+                            if (video.durationSeconds > 0) {
+                                val minutes = video.durationSeconds / 60
+                                val seconds = video.durationSeconds % 60
+                                Surface(Modifier.align(Alignment.BottomEnd).padding(7.dp), shape = RoundedCornerShape(5.dp), color = Color.Black.copy(alpha = .78f)) {
+                                    Text(String.format(Locale.US, "%d:%02d", minutes, seconds), modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp), color = Color.White, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    } else {
+                        Box(Modifier.fillMaxWidth().height(150.dp).clip(RoundedCornerShape(13.dp)).background(IosElevated), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = IosBlue, modifier = Modifier.size(48.dp))
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(video.title, color = IosTextPrimary, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(video.uploader, color = IosTextSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Icon(Icons.Rounded.PlayArrow, "Play video", tint = IosBlue, modifier = Modifier.size(30.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+private fun HomePlayerDialog(playback: ActivePlayback, onClose: () -> Unit) {
+    val context = LocalContext.current
+    val player = remember(playback.url) {
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setDefaultRequestProperties(playback.headers)
+        val mediaFactory = DefaultMediaSourceFactory(DefaultDataSource.Factory(context, httpFactory))
+        ExoPlayer.Builder(context).setMediaSourceFactory(mediaFactory).build().apply {
+            setMediaItem(MediaItem.fromUri(playback.url))
+            prepare()
+            playWhenReady = true
+        }
+    }
+    DisposableEffect(player) { onDispose { player.release() } }
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp).clip(RoundedCornerShape(20.dp)).background(IosCard).padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(playback.title, modifier = Modifier.weight(1f), color = IosTextPrimary, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                TextButton(onClick = onClose) { Text("Close", color = IosBlue) }
+            }
+            AndroidView(
+                factory = { viewContext -> PlayerView(viewContext).apply { useController = true; this.player = player } },
+                modifier = Modifier.fillMaxWidth().height(230.dp),
+                update = { it.player = player }
+            )
+            Text("Playback is streamed from the source. Some sites, formats, regions, or DRM-protected videos may not play.", color = IosTextSecondary, fontSize = 11.sp)
         }
     }
 }
