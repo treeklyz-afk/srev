@@ -91,6 +91,7 @@ internal object DownloadPreferences {
     private const val PREFS = "idz_download_settings"
     private const val MAX_FRAGMENTS = "max_fragments"
     private const val AUTO_DELETE_ADULT = "auto_delete_adult_after_24h"
+    private const val SHOW_XHAMSTER_HOME = "show_xhamster_home_feed"
     fun maxFragments(context: Context): Int = context.applicationContext
         .getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(MAX_FRAGMENTS, 8).coerceIn(1, 16)
     fun setMaxFragments(context: Context, value: Int) {
@@ -102,6 +103,12 @@ internal object DownloadPreferences {
     fun setAutoDeleteAdultMedia(context: Context, enabled: Boolean) {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putBoolean(AUTO_DELETE_ADULT, enabled).apply()
+    }
+    fun showXhamsterHomeFeed(context: Context): Boolean = context.applicationContext
+        .getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(SHOW_XHAMSTER_HOME, false)
+    fun setShowXhamsterHomeFeed(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(SHOW_XHAMSTER_HOME, enabled).apply()
     }
 }
 

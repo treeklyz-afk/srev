@@ -1,5 +1,6 @@
 package com.idz
 
+import android.app.Activity
 import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
@@ -239,6 +240,7 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
     var homeLoading by remember { mutableStateOf(false) }
     var homeMessage by remember { mutableStateOf("Loading videos from YouTube search…") }
     var activePlayback by remember { mutableStateOf<ActivePlayback?>(null) }
+    var showXhamsterHomeFeed by remember { mutableStateOf(AdultAccess.isGranted(context) && DownloadPreferences.showXhamsterHomeFeed(context)) }
     val notifyPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     LaunchedEffect(hasStorageAccess) {
@@ -363,6 +365,14 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
         try { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
         catch (_: Exception) { Toast.makeText(context, "Browser app nahi mila", Toast.LENGTH_SHORT).show() }
     }
+    fun openXhamsterActivity() {
+        if (!adultConsent || !showXhamsterHomeFeed) {
+            Toast.makeText(context, "Adult consent aur Home feed setting pehle enable karein", Toast.LENGTH_LONG).show()
+            return
+        }
+        runCatching { context.startActivity(Intent(context, XHamsterActivity::class.java)) }
+            .onFailure { Toast.makeText(context, "xHamster page open nahi hua", Toast.LENGTH_SHORT).show() }
+    }
     fun openOfflineFile(file: File) {
         if (!file.isFile) { Toast.makeText(context, "Offline file ab available nahi hai", Toast.LENGTH_SHORT).show(); return }
         try {
@@ -391,7 +401,17 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
                 if (!hasStorageAccess) IconButton(onClick = onRequestStorageAccess) { Icon(Icons.Rounded.FolderOpen, contentDescription = "Allow storage access", tint = IosOrange) }
             }
             when (screen) {
-                AppScreen.HOME -> HomeScreen(homeQuery, { homeQuery = it }, homeVideos, homeLoading, homeMessage, { searchHome() }, { playHomeVideo(it) })
+                AppScreen.HOME -> HomeScreen(
+                    query = homeQuery,
+                    onQuery = { homeQuery = it },
+                    videos = homeVideos,
+                    loading = homeLoading,
+                    message = homeMessage,
+                    onSearch = { searchHome() },
+                    onPlay = { playHomeVideo(it) },
+                    showXhamsterFeed = adultConsent && showXhamsterHomeFeed,
+                    onOpenXhamster = ::openXhamsterActivity
+                )
                 AppScreen.EXTRACT -> ExtractScreen(urlInput, { urlInput = it }, extracting, extractLog, bundle, hasStorageAccess, onRequestStorageAccess, { extract() })
                 AppScreen.FORMATS -> FormatScreen(bundle, filter, { filter = it }, { format -> selectedFormat = format; screen = AppScreen.QUALITY }, { screen = AppScreen.EXTRACT })
                 AppScreen.QUALITY -> QualityScreen(bundle, selectedFormat, { selectedFormat = it }, { selectedFormat?.let(::addDownload) }, { screen = AppScreen.FORMATS })
@@ -421,8 +441,15 @@ fun NetScreen(hasStorageAccess: Boolean, onRequestStorageAccess: () -> Unit) {
                     onRevokeConsent = {
                         AdultAccess.setGranted(context, false)
                         DownloadRepository.cancelAdultJobs(context)
+                        DownloadPreferences.setShowXhamsterHomeFeed(context, false)
+                        showXhamsterHomeFeed = false
                         adultConsent = false
                         screen = AppScreen.EXTRACT
+                    },
+                    showXhamsterHomeFeed = showXhamsterHomeFeed,
+                    onXhamsterHomeFeedChange = { enabled ->
+                        showXhamsterHomeFeed = enabled && adultConsent
+                        DownloadPreferences.setShowXhamsterHomeFeed(context, showXhamsterHomeFeed)
                     },
                     onClearHistory = {
                         DownloadRepository.all(context).filter { it.status !in listOf("Downloading", "Queued", "Paused") }.forEach { DownloadRepository.remove(context, it.id) }
@@ -443,8 +470,22 @@ private fun HomeScreen(
     loading: Boolean,
     message: String,
     onSearch: () -> Unit,
-    onPlay: (HomeVideo) -> Unit
+    onPlay: (HomeVideo) -> Unit,
+    showXhamsterFeed: Boolean,
+    onOpenXhamster: () -> Unit
 ) {
+    val context = LocalContext.current
+    val providerWebView = remember(context, showXhamsterFeed) {
+        if (showXhamsterFeed) XHamsterWebPolicy.createInlineWebView(context) else null
+    }
+    DisposableEffect(providerWebView) {
+        onDispose {
+            providerWebView?.stopLoading()
+            providerWebView?.webChromeClient = null
+            providerWebView?.webViewClient = android.webkit.WebViewClient()
+            providerWebView?.destroy()
+        }
+    }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(IosCard).padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -469,6 +510,20 @@ private fun HomeScreen(
                 Text("For You", color = IosTextPrimary, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                 Text(message, color = IosTextSecondary, fontSize = 12.sp)
                 if (loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = IosBlue)
+            }
+        }
+        if (showXhamsterFeed) item {
+            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(IosCard).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("xHamster · latest from the provider", color = IosTextPrimary, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                Text("This is xHamster's own live page and player, loaded only while the Settings switch and Adult consent are on. The provider decides what is available in your region and handles any protected playback.", color = IosTextSecondary, fontSize = 12.sp)
+                Button(onClick = onOpenXhamster, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp), colors = ButtonDefaults.buttonColors(containerColor = IosBlue)) {
+                    Icon(Icons.Rounded.OpenInBrowser, null); Spacer(Modifier.width(8.dp)); Text("Open xHamster full screen")
+                }
+                if (providerWebView != null) {
+                    AndroidView(factory = { providerWebView }, modifier = Modifier.fillMaxWidth().height(620.dp))
+                } else {
+                    Text("WebView isn't available in this preview. Use the full-screen button on your device.", color = IosTextSecondary, fontSize = 12.sp)
+                }
             }
         }
         items(videos, key = { it.url }) { video ->
@@ -706,6 +761,8 @@ private fun AdultHubScreen(
 @Composable
 private fun SettingsScreen(
     adultConsent: Boolean,
+    showXhamsterHomeFeed: Boolean,
+    onXhamsterHomeFeedChange: (Boolean) -> Unit,
     runtimeText: String,
     onEnableAdult: () -> Unit,
     onRevokeConsent: () -> Unit,
@@ -721,7 +778,7 @@ private fun SettingsScreen(
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(IosCard).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Media runtime", color = IosTextPrimary, fontWeight = FontWeight.SemiBold)
             Text(runtimeText, color = IosGreen, fontSize = 13.sp)
-            Text("Adult sites are opened in the external browser; app analysis uses yt-dlp on pasted links.", color = IosTextSecondary, fontSize = 12.sp)
+            Text("xHamster can appear on Home inside its own provider page when its setting and Adult consent are enabled. Other provider links can still open externally.", color = IosTextSecondary, fontSize = 12.sp)
         }
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(IosCard).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Adult-content access", color = IosTextPrimary, fontWeight = FontWeight.SemiBold)
@@ -731,6 +788,13 @@ private fun SettingsScreen(
                     Text("Enable opens the 18+ consent gate; disabling blocks provider entry again.", color = IosTextSecondary, fontSize = 12.sp)
                 }
                 Switch(checked = adultConsent, onCheckedChange = { enabled -> if (enabled) onEnableAdult() else onRevokeConsent() })
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Column(Modifier.weight(1f)) {
+                    Text("Show xHamster latest page on Home", color = IosTextPrimary, fontWeight = FontWeight.SemiBold)
+                    Text(if (adultConsent) "Loads xHamster's own current homepage/player inside Home; no feed is fetched while off." else "Enable Adult access and complete the 18+ consent gate first.", color = IosTextSecondary, fontSize = 12.sp)
+                }
+                Switch(checked = showXhamsterHomeFeed, enabled = adultConsent, onCheckedChange = onXhamsterHomeFeedChange)
             }
         }
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(IosCard).padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
